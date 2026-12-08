@@ -1,0 +1,38 @@
+modules:
+  jira:projectPage:
+    - key: controltrace-project-page
+      resource: main
+      resolver:
+        function: resolver
+      title: ControlTrace
+  function:
+    - key: resolver
+      handler: index.handler
+
+resources:
+  - key: main
+    path: static/ui/dist
+
+permissions:
+  scopes:
+    - storage:app
+    - read:jira-work
+    - write:jira-work
+    - read:space:confluence
+    - read:page:confluence
+    - write:page:confluence
+  content:
+    styles:
+      - 'unsafe-inline'
+
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/8e18d440-683d-4451-b434-0b46f6632733
+  compatibility:
+    jira:
+      required: true
+    confluence:
+      required: false
