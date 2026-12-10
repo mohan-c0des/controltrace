@@ -5,9 +5,15 @@ modules:
       resolver:
         function: resolver
       title: ControlTrace
+  consumer:
+    - key: spike-consumer
+      queue: spike-queue
+      function: spike-worker
   function:
     - key: resolver
       handler: index.handler
+    - key: spike-worker
+      handler: spikeQueue.handler
 
 resources:
   - key: main
@@ -18,18 +24,19 @@ permissions:
     - storage:app
     - read:jira-work
     - write:jira-work
+    - read:jira-user
     - read:space:confluence
     - read:page:confluence
     - write:page:confluence
+    - read:label:confluence
+    - write:label:confluence
   content:
     styles:
       - 'unsafe-inline'
 
 app:
   runtime:
-    name: nodejs24.x
-    memoryMB: 256
-    architecture: arm64
+    name: nodejs22.x
   id: ari:cloud:ecosystem::app/8e18d440-683d-4451-b434-0b46f6632733
   compatibility:
     jira:
