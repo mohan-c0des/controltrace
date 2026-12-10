@@ -4,7 +4,8 @@
     "guard:g1": "node scripts/guard-no-sample-in-engine.ts",
     "test:domain": "node --test tests/domain/**/*.test.ts",
     "test:tools": "node --test tests/tools/*.test.ts",
-    "ci": "npm run guard:g1 && npm run typecheck && npm run test:domain && npm run test:tools"
+    "test:adapters": "node --test tests/adapters/*.test.ts",
+    "ci": "npm run guard:g1 && npm run typecheck && npm run test:domain && npm run test:tools && npm run test:adapters"
   },
   "dependencies": {
     "@forge/api": "^8.6.0",
