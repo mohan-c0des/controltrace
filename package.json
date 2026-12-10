@@ -3,7 +3,7 @@
     "typecheck": "tsc --noEmit",
     "guard:g1": "node scripts/guard-no-sample-in-engine.ts",
     "test:domain": "node --test tests/domain/**/*.test.ts",
-    "ci": "npm run guard:g1 && npm run typecheck"
+    "ci": "npm run guard:g1 && npm run typecheck && npm run test:domain"
   },
   "dependencies": {
     "@forge/api": "^8.6.0",
