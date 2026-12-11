@@ -5,7 +5,8 @@
     "test:domain": "node --test tests/domain/**/*.test.ts",
     "test:tools": "node --test tests/tools/*.test.ts",
     "test:adapters": "node --test tests/adapters/*.test.ts",
-    "ci": "npm run guard:g1 && npm run typecheck && npm run test:domain && npm run test:tools && npm run test:adapters"
+    "test:services": "node --test tests/services/*.test.ts",
+    "ci": "npm run guard:g1 && npm run typecheck && npm run test:domain && npm run test:tools && npm run test:adapters && npm run test:services"
   },
   "dependencies": {
     "@forge/api": "^8.6.0",
