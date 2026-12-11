@@ -13,27 +13,27 @@
  */
 
 import { z } from 'zod';
-import { redactSecrets } from '../adapters/errors.ts';
+import { redactSecrets } from '../adapters/errors';
 import {
   JiraClient,
   createForgeJiraTransport,
   type AssumeTrustedRouteFn,
   type ForgeJiraApiLike,
-} from '../integrations/jiraClient.ts';
+} from '../integrations/jiraClient';
 import {
   createForgeKvStore,
   type ForgeKvsLike,
   type KvStore,
-} from '../storage/keys.ts';
-import { createRepositories } from '../storage/repo.ts';
-import { AuditService, type ClockFn } from '../services/core.ts';
+} from '../storage/keys';
+import { createRepositories } from '../storage/repo';
+import { AuditService, type ClockFn } from '../services/core';
 import {
   EvaluationService,
   type ConfluenceCollectorFn,
   type EvaluationChunkQueuePayload,
   type EvaluationQueueDispatcher,
   type ProcessChunkResult,
-} from '../services/evaluation.ts';
+} from '../services/evaluation';
 
 // ============================================================================
 // 1. Constants & Zod Payload Schemas (Layer 5 Input Validation)

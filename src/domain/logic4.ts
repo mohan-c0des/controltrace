@@ -18,7 +18,7 @@ import type {
   Rule,
   RuleGroup,
   RuleNode,
-} from './types.ts';
+} from './types';
 
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
 

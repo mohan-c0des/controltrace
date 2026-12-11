@@ -33,15 +33,15 @@ import type {
   RecordRollup,
   Severity,
   TriageDecision,
-} from '../domain/types.ts';
-import type { StoredDraftPlan } from '../tools/contract.ts';
+} from '../domain/types';
+import type { StoredDraftPlan } from '../tools/contract';
 import {
   StorageError,
   StorageKeys,
   assertValidSiteId,
   toAuditYearMonth,
   type KvStore,
-} from './keys.ts';
+} from './keys';
 
 // ============================================================================
 // 1. Repository Constants & Supplementary Record Types

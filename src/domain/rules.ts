@@ -29,7 +29,7 @@ import {
   isRuleGroup,
   parseTimestampMs,
   readEvidenceField,
-} from './logic4.ts';
+} from './logic4';
 import type {
   ChangeApproval,
   ChangeEvidence,
@@ -44,7 +44,7 @@ import type {
   Rule,
   RuleNode,
   SourceLink,
-} from './types.ts';
+} from './types';
 
 export interface RuleEvalContext {
   control: Control;

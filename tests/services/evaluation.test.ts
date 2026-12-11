@@ -23,27 +23,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { InMemoryKvStore } from '../../src/storage/keys.ts';
-import { createRepositories } from '../../src/storage/repo.ts';
+import { InMemoryKvStore } from '../../src/storage/keys';
+import { createRepositories } from '../../src/storage/repo';
 import {
   createCoreServices,
   type CreateControlInput,
-} from '../../src/services/core.ts';
-import { EvaluationService } from '../../src/services/evaluation.ts';
+} from '../../src/services/core';
+import { EvaluationService } from '../../src/services/evaluation';
 import {
   InMemoryEvaluationQueue,
   createForgeQueueDispatcher,
   createQueueEventProcessor,
   type ForgeQueueLike,
-} from '../../src/queue/consumer.ts';
+} from '../../src/queue/consumer';
 import {
   JiraClient,
   type JiraTransport,
   type JiraTransportRequest,
   type JiraTransportResponse,
   type RawJiraIssueDto,
-} from '../../src/integrations/jiraClient.ts';
-import type { ChangeEvidence } from '../../src/domain/types.ts';
+} from '../../src/integrations/jiraClient';
+import type { ChangeEvidence } from '../../src/domain/types';
 
 const SITE_ID = 'site-wp06-test';
 const SITE_URL = 'https://mohanonnly.atlassian.net';

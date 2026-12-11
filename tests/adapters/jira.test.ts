@@ -21,7 +21,7 @@ import assert from 'node:assert/strict';
 import {
   classifyHttpError,
   redactSecrets,
-} from '../../src/adapters/errors.ts';
+} from '../../src/adapters/errors';
 import {
   DEFAULT_JIRA_EVIDENCE_FIELDS,
   buildJqlFromJiraScope,
@@ -30,7 +30,7 @@ import {
   normalizeJiraIssue,
   previewJiraScope,
   resolveJiraIssuesByKeys,
-} from '../../src/adapters/jira.ts';
+} from '../../src/adapters/jira';
 import {
   JiraClient,
   createForgeJiraTransport,
@@ -39,16 +39,16 @@ import {
   type JiraTransportRequest,
   type JiraTransportResponse,
   type RawJiraIssueDto,
-} from '../../src/integrations/jiraClient.ts';
+} from '../../src/integrations/jiraClient';
 import {
   diffEvaluations,
   evaluateControl,
-} from '../../src/domain/evaluator.ts';
+} from '../../src/domain/evaluator';
 import type {
   ChangeEvidence,
   Control,
   EvalContext,
-} from '../../src/domain/types.ts';
+} from '../../src/domain/types';
 
 const NOW = '2026-12-10T18:00:00.000Z';
 const SITE_URL = 'https://mohanonnly.atlassian.net';

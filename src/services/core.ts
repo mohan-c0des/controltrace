@@ -18,8 +18,8 @@ import { createHash } from 'node:crypto';
 import {
   evaluateControl,
   validateControl,
-} from '../domain/evaluator.ts';
-import { computeIdempotencyKey } from '../domain/logic4.ts';
+} from '../domain/evaluator';
+import { computeIdempotencyKey } from '../domain/logic4';
 import type {
   ActionRecord,
   AuditEvent,
@@ -34,12 +34,12 @@ import type {
   RuleNode,
   Severity,
   System,
-} from '../domain/types.ts';
-import { normalizeAdapterError } from '../adapters/errors.ts';
+} from '../domain/types';
+import { normalizeAdapterError } from '../adapters/errors';
 import type {
   AuditQueryFilter,
   ControlTraceRepositories,
-} from '../storage/repo.ts';
+} from '../storage/repo';
 
 // ============================================================================
 // 1. Service Error & Shared Clock Type

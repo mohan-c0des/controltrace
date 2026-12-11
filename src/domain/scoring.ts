@@ -25,8 +25,8 @@ import {
   elapsedDays,
   isRuleGroup,
   parseTimestampMs,
-} from './logic4.ts';
-import type { PopulationSelection } from './population.ts';
+} from './logic4';
+import type { PopulationSelection } from './population';
 import type {
   CheckResult,
   CollectionReport,
@@ -45,7 +45,7 @@ import type {
   Severity,
   SourceLink,
   TriageDecision,
-} from './types.ts';
+} from './types';
 
 const CONFIDENCE_RANK: Record<Confidence, number> = {
   unknown: 0,

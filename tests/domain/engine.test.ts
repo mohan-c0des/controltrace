@@ -21,14 +21,14 @@ import {
   computeFindingKey,
   computeIdempotencyKey,
   computeRecordHash,
-} from '../../src/domain/logic4.ts';
-import { evaluateSingleRule } from '../../src/domain/rules.ts';
+} from '../../src/domain/logic4';
+import { evaluateSingleRule } from '../../src/domain/rules';
 import {
   describeRuleNode,
   diffEvaluations,
   evaluateControl,
   validateControl,
-} from '../../src/domain/evaluator.ts';
+} from '../../src/domain/evaluator';
 import type {
   ChangeEvidence,
   CollectionReport,
@@ -42,7 +42,7 @@ import type {
   Outcome,
   Rule,
   RuleNode,
-} from '../../src/domain/types.ts';
+} from '../../src/domain/types';
 
 const NOW = '2026-12-10T12:00:00.000Z';
 

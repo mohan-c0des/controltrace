@@ -18,8 +18,8 @@
 
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { diffEvaluations } from '../domain/evaluator.ts';
-import { computeIdempotencyKey } from '../domain/logic4.ts';
+import { diffEvaluations } from '../domain/evaluator';
+import { computeIdempotencyKey } from '../domain/logic4';
 import type {
   ActionRecord,
   Confidence,
@@ -33,7 +33,7 @@ import type {
   PlannedActionType,
   Severity,
   SourceLink,
-} from '../domain/types.ts';
+} from '../domain/types';
 
 export const READINESS_DISCLAIMER =
   'ControlTrace provides readiness evidence for human review. It is not a certification and does not guarantee compliance.';

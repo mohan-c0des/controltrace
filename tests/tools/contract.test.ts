@@ -19,7 +19,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { evaluateControl } from '../../src/domain/evaluator.ts';
+import { evaluateControl } from '../../src/domain/evaluator';
 import type {
   ActionRecord,
   ChangeEvidence,
@@ -30,7 +30,7 @@ import type {
   Evidence,
   ExceptionRecord,
   JiraIssueEvidence,
-} from '../../src/domain/types.ts';
+} from '../../src/domain/types';
 import {
   CONTROLTRACE_TOOL_CATALOGUE,
   READINESS_DISCLAIMER,
@@ -38,7 +38,7 @@ import {
   createToolHandlers,
   type StoredDraftPlan,
   type ToolDataProvider,
-} from '../../src/tools/contract.ts';
+} from '../../src/tools/contract';
 
 const NOW_T1 = '2026-12-10T10:00:00.000Z';
 const NOW_T2 = '2026-12-10T12:00:00.000Z';

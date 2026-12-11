@@ -2,11 +2,12 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "guard:g1": "node scripts/guard-no-sample-in-engine.ts",
-    "test:domain": "node --test tests/domain/**/*.test.ts",
-    "test:tools": "node --test tests/tools/*.test.ts",
-    "test:adapters": "node --test tests/adapters/*.test.ts",
-    "test:services": "node --test tests/services/*.test.ts",
-    "ci": "npm run guard:g1 && npm run typecheck && npm run test:domain && npm run test:tools && npm run test:adapters && npm run test:services"
+    "test:domain": "node --import tsx --test tests/domain/*.test.ts",
+    "test:tools": "node --import tsx --test tests/tools/*.test.ts",
+    "test:adapters": "node --import tsx --test tests/adapters/*.test.ts",
+    "test:services": "node --import tsx --test tests/services/*.test.ts",
+    "test:resolvers": "node --import tsx --test tests/resolvers/*.test.ts",
+    "ci": "npm run guard:g1 && npm run typecheck && npm run test:domain && npm run test:tools && npm run test:adapters && npm run test:services && npm run test:resolvers"
   },
   "dependencies": {
     "@forge/api": "^8.6.0",
@@ -18,6 +19,7 @@
   "devDependencies": {
     "@types/node": "^26.6.12",
     "fast-check": "^4.11.0",
+    "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }
 }

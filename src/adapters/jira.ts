@@ -14,7 +14,7 @@
  *    discovery (`discoverJiraMetadata`) for the Scope Setup and Control Builder.
  */
 
-import { evaluatePredicates } from '../domain/logic4.ts';
+import { evaluatePredicates } from '../domain/logic4';
 import type {
   CollectionError,
   JiraIssueEvidence,
@@ -22,7 +22,7 @@ import type {
   JiraScope,
   Predicate,
   SourceCollectionStats,
-} from '../domain/types.ts';
+} from '../domain/types';
 import {
   JiraClient,
   assertValidIssueKey,
@@ -33,8 +33,8 @@ import {
   type JiraProjectDto,
   type RawJiraIssueDto,
   type RawJiraIssueLinkDto,
-} from '../integrations/jiraClient.ts';
-import { AdapterError, normalizeAdapterError } from './errors.ts';
+} from '../integrations/jiraClient';
+import { AdapterError, normalizeAdapterError } from './errors';
 
 // ============================================================================
 // 1. Minimal Field Set & Input Helpers (Data Minimization — Layer 3)

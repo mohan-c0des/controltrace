@@ -26,24 +26,24 @@ import {
   createForgeKvStore,
   type ForgeKvsLike,
   type KvStore,
-} from '../../src/storage/keys.ts';
+} from '../../src/storage/keys';
 import {
   FULL_EVALUATION_RETENTION,
   createRepositories,
   isCompactedEvaluation,
-} from '../../src/storage/repo.ts';
+} from '../../src/storage/repo';
 import {
   ServiceValidationError,
   createCoreServices,
   type CreateControlInput,
-} from '../../src/services/core.ts';
+} from '../../src/services/core';
 import type {
   EvaluationResult,
   Evidence,
   ExceptionRecord,
   JiraIssueEvidence,
   TriageDecision,
-} from '../../src/domain/types.ts';
+} from '../../src/domain/types';
 
 // ============================================================================
 // 1. Simulated `@forge/kvs` Backend & Shared Test Factories

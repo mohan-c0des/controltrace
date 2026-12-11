@@ -16,7 +16,7 @@ import {
   findMatchedPath,
   isRuleGroup,
   parseTimestampMs,
-} from './logic4.ts';
+} from './logic4';
 import type {
   ChangeEvidence,
   ConfluencePageEvidence,
@@ -26,7 +26,7 @@ import type {
   JiraIssueEvidence,
   LedgerEvidence,
   RuleNode,
-} from './types.ts';
+} from './types';
 
 export interface PopulationSelection {
   /** All deduplicated input records sorted deterministically by `id`. */

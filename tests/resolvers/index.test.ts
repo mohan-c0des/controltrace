@@ -1,0 +1,657 @@
+/**
+ * ControlTrace v3 — Forge Resolvers Integration Test Suite (WP07B)
+ *
+ * Verifies WP07 acceptance criteria and Defense-in-Depth Layers 2, 4, 5, 8 & 9:
+ * 1. Tenant isolation via `context.cloudId` (missing cloudId fails closed; two
+ *    sites sharing a KvStore never see each other's controls or audit events).
+ * 2. End-to-end live-like Jira flow: workspace context -> metadata discovery ->
+ *    scope preview -> non-persisted Builder dry-run -> control creation ->
+ *    live evaluation -> Jira issue edit -> recheck diff -> detail & audit export.
+ * 3. Async chunked job flow through resolvers (`runEvaluation`, `getJobStatus`,
+ *    `cancelEvaluation`) with queue draining.
+ * 4. Shared read-only Rovo/MCP tool parity via `invokeReadOnlyTool`.
+ * 5. Graceful degradation when Jira returns HTTP 403, strict Zod payload
+ *    validation, secret redaction in error envelopes, and `@forge/resolver`
+ *    registration binding.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  createControlTraceResolvers,
+  registerControlTraceResolvers,
+  type ForgeResolverContext,
+  type ForgeResolverLike,
+  type ResolverDeps,
+} from '../../src/resolvers/index';
+import { InMemoryKvStore } from '../../src/storage/keys';
+import { createRepositories } from '../../src/storage/repo';
+import {
+  InMemoryEvaluationQueue,
+  createQueueEventProcessor,
+} from '../../src/queue/consumer';
+import {
+  JiraClient,
+  type JiraTransport,
+  type JiraTransportRequest,
+  type JiraTransportResponse,
+  type RawJiraIssueDto,
+} from '../../src/integrations/jiraClient';
+
+const SITE_A = 'site-alpha-wp07';
+const SITE_B = 'site-beta-wp07';
+const SITE_URL = 'https://mohanonnly.atlassian.net';
+
+// ============================================================================
+// 1. Test Harness & Recorded Jira REST v3 Mock
+// ============================================================================
+
+function jsonResponse(status: number, body: unknown): JiraTransportResponse {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => null },
+    async text(): Promise<string> {
+      return typeof body === 'string' ? body : JSON.stringify(body);
+    },
+  };
+}
+
+function makeRawJiraIssue(
+  index: number,
+  overrides: {
+    key?: string;
+    projectKey?: string;
+    priority?: string;
+    assignee?: { accountId: string; displayName: string } | null;
+    duedate?: string | null;
+    summary?: string;
+  } = {}
+): RawJiraIssueDto {
+  const projectKey = overrides.projectKey ?? 'KAN';
+  const key = overrides.key ?? `${projectKey}-${index}`;
+  return {
+    id: String(30000 + index),
+    key,
+    self: `${SITE_URL}/rest/api/3/issue/${30000 + index}`,
+    fields: {
+      project: { id: '10000', key: projectKey, name: 'Kanban Security' },
+      issuetype: { id: '10003', name: 'Task', subtask: false },
+      summary: overrides.summary ?? `Security item ${key}`,
+      status: {
+        id: '3',
+        name: 'In Progress',
+        statusCategory: { key: 'indeterminate' },
+      },
+      priority: { id: '1', name: overrides.priority ?? 'Critical' },
+      labels: ['security'],
+      components: [],
+      assignee:
+        'assignee' in overrides
+          ? overrides.assignee
+          : { accountId: 'acc-alice', displayName: 'Alice Chen' },
+      reporter: { accountId: 'acc-mohan', displayName: 'Mohan Krishna' },
+      duedate: 'duedate' in overrides ? overrides.duedate : '2026-12-25',
+      created: '2026-12-01T10:00:00.000Z',
+      resolutiondate: null,
+      updated: '2026-12-11T10:00:00.000Z',
+      issuelinks: [],
+    },
+  };
+}
+
+interface HarnessOptions {
+  kvStore?: InMemoryKvStore;
+  getIssues?: () => RawJiraIssueDto[];
+  failJiraWithStatus?: number;
+  failJiraMessage?: string;
+  pageSize?: number;
+}
+
+function createResolverHarness(options: HarnessOptions = {}) {
+  const kvStore = options.kvStore ?? new InMemoryKvStore();
+  const queue = new InMemoryEvaluationQueue();
+  let tick = Date.parse('2026-12-11T12:00:00.000Z');
+  const clock = () => {
+    tick += 1000;
+    return new Date(tick).toISOString();
+  };
+
+  let issues: RawJiraIssueDto[] = options.getIssues
+    ? options.getIssues()
+    : [
+        makeRawJiraIssue(1, {
+          assignee: { accountId: 'acc-alice', displayName: 'Alice Chen' },
+          duedate: '2026-12-25',
+        }),
+        makeRawJiraIssue(2, {
+          assignee: null,
+          duedate: '2026-12-25',
+        }),
+      ];
+
+  const getCurrentIssues = () => (options.getIssues ? options.getIssues() : issues);
+
+  const transport: JiraTransport = {
+    async request(req: JiraTransportRequest): Promise<JiraTransportResponse> {
+      if (options.failJiraWithStatus) {
+        return jsonResponse(options.failJiraWithStatus, {
+          errorMessages: [
+            options.failJiraMessage ?? 'Missing read:jira-work scope',
+          ],
+        });
+      }
+
+      if (req.path === '/rest/api/3/myself') {
+        return jsonResponse(200, {
+          accountId: 'acc-mohan',
+          displayName: 'Mohan Krishna',
+        });
+      }
+
+      if (req.path.startsWith('/rest/api/3/project/search')) {
+        return jsonResponse(200, {
+          values: [{ id: '10000', key: 'KAN', name: 'Kanban Security' }],
+          startAt: 0,
+          maxResults: 100,
+          total: 1,
+          isLast: true,
+        });
+      }
+
+      if (req.path === '/rest/api/3/field') {
+        return jsonResponse(200, [
+          { id: 'assignee', name: 'Assignee', custom: false },
+          { id: 'duedate', name: 'Due date', custom: false },
+          { id: 'priority', name: 'Priority', custom: false },
+        ]);
+      }
+
+      if (req.path === '/rest/api/3/issueLinkType') {
+        return jsonResponse(200, {
+          issueLinkTypes: [
+            { id: '1', name: 'Relates', inward: 'relates to', outward: 'relates to' },
+          ],
+        });
+      }
+
+      if (req.path.includes('/createmeta/KAN/issuetypes')) {
+        return jsonResponse(200, {
+          issueTypes: [
+            { id: '10003', name: 'Task', subtask: false },
+            { id: '10004', name: 'Bug', subtask: false },
+          ],
+        });
+      }
+
+      if (req.path.startsWith('/rest/api/3/mypermissions')) {
+        return jsonResponse(200, {
+          permissions: {
+            BROWSE_PROJECTS: { id: '1', key: 'BROWSE_PROJECTS', name: 'Browse', havePermission: true },
+            CREATE_ISSUES: { id: '2', key: 'CREATE_ISSUES', name: 'Create', havePermission: true },
+            LINK_ISSUES: { id: '3', key: 'LINK_ISSUES', name: 'Link', havePermission: true },
+            EDIT_ISSUES: { id: '4', key: 'EDIT_ISSUES', name: 'Edit', havePermission: true },
+          },
+        });
+      }
+
+      if (req.path === '/rest/api/3/search/jql') {
+        const body = (req.body ?? {}) as {
+          nextPageToken?: string;
+          maxResults?: number;
+        };
+        const offset = body.nextPageToken?.startsWith('offset:')
+          ? Number(body.nextPageToken.slice('offset:'.length)) || 0
+          : 0;
+        const limit = Math.max(1, Math.min(100, body.maxResults ?? 50));
+        const all = getCurrentIssues();
+        const slice = all.slice(offset, offset + limit);
+        const nextOffset = offset + slice.length;
+        const hasMore = nextOffset < all.length;
+
+        return jsonResponse(200, {
+          issues: slice,
+          nextPageToken: hasMore ? `offset:${nextOffset}` : undefined,
+          isLast: !hasMore,
+        });
+      }
+
+      return jsonResponse(404, { message: `Unhandled mock path ${req.path}` });
+    },
+  };
+
+  const jiraClient = new JiraClient({
+    transport,
+    siteBaseUrl: SITE_URL,
+    maxRetries: 0,
+    sleep: async () => {},
+  });
+
+  const getDeps = (context: ForgeResolverContext): ResolverDeps => ({
+    siteId: context.cloudId!,
+    actorAccountId: context.accountId ?? 'acc-mohan',
+    siteBaseUrl: context.siteUrl ?? SITE_URL,
+    repos: createRepositories(kvStore, context.cloudId!),
+    jiraClient,
+    queue,
+    pageSize: options.pageSize ?? 50,
+    now: clock,
+  });
+
+  const resolvers = createControlTraceResolvers(getDeps);
+  const processEvent = createQueueEventProcessor({
+    kvStore,
+    queue,
+    createJiraClient: () => jiraClient,
+    siteBaseUrl: SITE_URL,
+    pageSize: options.pageSize ?? 50,
+    now: clock,
+  });
+
+  return {
+    kvStore,
+    queue,
+    resolvers,
+    processEvent,
+    getDeps,
+    setIssues(next: RawJiraIssueDto[]) {
+      issues = next;
+    },
+  };
+}
+
+function makeContext(cloudId = SITE_A, accountId = 'acc-mohan'): ForgeResolverContext {
+  return {
+    cloudId,
+    accountId,
+    siteUrl: SITE_URL,
+    extension: {
+      project: { id: '10000', key: 'KAN' },
+    },
+  };
+}
+
+function makeControlPayload(id = 'ctl_kan_owner') {
+  return {
+    id,
+    name: 'Critical KAN tasks require an assignee',
+    statement: 'Every critical Jira task in KAN must have an assigned owner.',
+    owner: 'sec-ops',
+    severity: 'high' as const,
+    reviewWindowDays: 30,
+    scope: {
+      jira: { projects: ['KAN'], issueTypes: ['Task'] },
+      populationFilter: [{ field: 'priority', op: 'eq' as const, value: 'Critical' }],
+      maxRecords: 200,
+    },
+    rules: {
+      op: 'all' as const,
+      children: [
+        {
+          id: 'r_owner',
+          type: 'owner_required' as const,
+          label: 'Has an owner',
+          severity: 'high' as const,
+          appliesTo: 'jira_issue' as const,
+          params: { ownerField: 'assignee' },
+        },
+      ],
+    },
+    allowEmptyPopulation: false,
+  };
+}
+
+// ============================================================================
+// 2. End-to-End Live Jira Flow Through Resolvers
+// ============================================================================
+
+test('full live Jira resolver flow: discover -> preview -> dryRun -> create -> evaluate -> edit -> recheck diff -> audit', async () => {
+  const harness = createResolverHarness();
+  const ctx = makeContext();
+
+  // 1. Workspace context
+  const ws = await harness.resolvers.getWorkspaceContext({ context: ctx });
+  assert.equal(ws.ok, true);
+  if (!ws.ok) return;
+  assert.equal(ws.data.jiraConnected, true);
+  assert.equal(ws.data.actor.displayName, 'Mohan Krishna');
+  assert.equal(ws.data.extensionProjectKey, 'KAN');
+  assert.equal(ws.data.projects[0]?.key, 'KAN');
+  assert.equal(ws.data.permissions.CREATE_ISSUES, true);
+
+  // 2. Discover live Jira metadata
+  const meta = await harness.resolvers.discoverJiraMetadata({
+    context: ctx,
+    payload: { projectKey: 'KAN' },
+  });
+  assert.equal(meta.ok, true);
+  if (!meta.ok) return;
+  assert.equal(meta.data.issueTypes.length, 2);
+  assert.equal(meta.data.linkTypes[0]?.name, 'Relates');
+
+  // 3. Preview Jira scope
+  const preview = await harness.resolvers.previewJiraScope({
+    context: ctx,
+    payload: {
+      scope: { projects: ['KAN'], issueTypes: ['Task'] },
+      populationFilter: [{ field: 'priority', op: 'eq', value: 'Critical' }],
+    },
+  });
+  assert.equal(preview.ok, true);
+  if (!preview.ok) return;
+  assert.equal(preview.data.ok, true);
+  assert.equal(preview.data.populationCount, 2);
+
+  // 4. Dry-run candidate control (must NOT persist control or evaluation)
+  const dryRun = await harness.resolvers.dryRunControl({
+    context: ctx,
+    payload: { control: makeControlPayload('ctl_preview_only') },
+  });
+  assert.equal(dryRun.ok, true);
+  if (!dryRun.ok) return;
+  assert.equal(dryRun.data.validationErrors.length, 0);
+  assert.equal(dryRun.data.previewResult.state, 'degraded');
+  assert.ok(dryRun.data.ruleDescription.includes('Critical KAN tasks require an assignee'));
+
+  const listAfterDryRun = await harness.resolvers.listControls({ context: ctx });
+  assert.equal(listAfterDryRun.ok, true);
+  if (listAfterDryRun.ok) {
+    assert.equal(listAfterDryRun.data.length, 0, 'dryRunControl must never persist');
+  }
+
+  // 5. Create control
+  const created = await harness.resolvers.createControl({
+    context: ctx,
+    payload: makeControlPayload(),
+  });
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+  assert.equal(created.data.control.version, 1);
+
+  // 6. Run live evaluation (sync fast-path) -> degraded (KAN-2 unassigned)
+  const eval1 = await harness.resolvers.runEvaluation({
+    context: ctx,
+    payload: { controlId: 'ctl_kan_owner' },
+  });
+  assert.equal(eval1.ok, true);
+  if (!eval1.ok) return;
+  assert.equal(eval1.data.mode, 'sync');
+  assert.equal(eval1.data.evaluation?.state, 'degraded');
+  assert.equal(eval1.data.evaluation?.counts.failed, 1);
+
+  // 7. Edit KAN-2 in Jira to assign an owner and run Recheck
+  harness.setIssues([
+    makeRawJiraIssue(1, { assignee: { accountId: 'acc-alice', displayName: 'Alice Chen' } }),
+    makeRawJiraIssue(2, { assignee: { accountId: 'acc-priya', displayName: 'Priya Nair' } }),
+  ]);
+
+  const eval2 = await harness.resolvers.runEvaluation({
+    context: ctx,
+    payload: { controlId: 'ctl_kan_owner' },
+  });
+  assert.equal(eval2.ok, true);
+  if (!eval2.ok) return;
+  assert.equal(eval2.data.evaluation?.state, 'ready_for_review');
+  assert.equal(eval2.data.evaluation?.confidence, 'high');
+  assert.equal(eval2.data.diff?.stateFrom, 'degraded');
+  assert.equal(eval2.data.diff?.stateTo, 'ready_for_review');
+  assert.equal(eval2.data.diff?.resolved.length, 1);
+
+  // 8. Control detail exposes latest eval, previous eval, diff, evidence, and history
+  const detail = await harness.resolvers.getControlDetail({
+    context: ctx,
+    payload: { controlId: 'ctl_kan_owner' },
+  });
+  assert.equal(detail.ok, true);
+  if (!detail.ok) return;
+  assert.equal(detail.data.latestEvaluation?.state, 'ready_for_review');
+  assert.equal(detail.data.previousEvaluation?.state, 'degraded');
+  assert.equal(detail.data.diff?.resolved.length, 1);
+  assert.equal(detail.data.evidence.length, 2);
+  assert.equal(detail.data.history.length, 2);
+
+  // 9. Update control increments version & audit trail exports cleanly
+  const updated = await harness.resolvers.updateControl({
+    context: ctx,
+    payload: {
+      controlId: 'ctl_kan_owner',
+      patch: { name: 'Critical KAN tasks require an assignee (v2)' },
+    },
+  });
+  assert.equal(updated.ok, true);
+  if (updated.ok) {
+    assert.equal(updated.data.control.version, 2);
+  }
+
+  const auditList = await harness.resolvers.listAuditEvents({
+    context: ctx,
+    payload: { controlId: 'ctl_kan_owner' },
+  });
+  assert.equal(auditList.ok, true);
+  if (auditList.ok) {
+    const types = auditList.data.map((e) => e.type);
+    assert.ok(types.includes('control_created'));
+    assert.ok(types.includes('evaluation_completed'));
+    assert.ok(types.includes('recheck_completed'));
+    assert.ok(types.includes('control_updated'));
+  }
+
+  const exported = await harness.resolvers.exportAuditJson({
+    context: ctx,
+    payload: { controlId: 'ctl_kan_owner' },
+  });
+  assert.equal(exported.ok, true);
+  if (exported.ok) {
+    assert.ok(exported.data.filename.endsWith('.json'));
+    const parsedJson = JSON.parse(exported.data.json) as { siteId: string; count: number };
+    assert.equal(parsedJson.siteId, SITE_A);
+    assert.ok(parsedJson.count >= 4);
+  }
+});
+
+// ============================================================================
+// 3. Async Chunked Evaluation Polling & Cancellation via Resolvers
+// ============================================================================
+
+test('async chunked evaluation supports getJobStatus polling and cancelEvaluation through resolvers', async () => {
+  const bigIssues = Array.from({ length: 120 }, (_, i) => makeRawJiraIssue(i + 1));
+  const harness = createResolverHarness({
+    getIssues: () => bigIssues,
+    pageSize: 50,
+  });
+  const ctx = makeContext();
+
+  await harness.resolvers.createControl({
+    context: ctx,
+    payload: makeControlPayload('ctl_async_kan'),
+  });
+
+  const started = await harness.resolvers.runEvaluation({
+    context: ctx,
+    payload: { controlId: 'ctl_async_kan', pageSize: 50 },
+  });
+  assert.equal(started.ok, true);
+  if (!started.ok) return;
+  assert.equal(started.data.mode, 'async');
+  const jobId = started.data.job.jobId;
+
+  // Poll mid-run status
+  const midStatus = await harness.resolvers.getJobStatus({
+    context: ctx,
+    payload: { jobId },
+  });
+  assert.equal(midStatus.ok, true);
+  if (midStatus.ok) {
+    assert.equal(midStatus.data.job.status, 'running');
+    assert.equal(midStatus.data.job.pagesRead, 1);
+    assert.equal(midStatus.data.evaluation, null);
+  }
+
+  // Drain remaining 2 pages through the real queue processor
+  while (harness.queue.pendingCount() > 0) {
+    const next = harness.queue.shift()!;
+    await harness.processEvent({ body: next });
+  }
+
+  // Poll completed status -> returns evaluation automatically
+  const doneStatus = await harness.resolvers.getJobStatus({
+    context: ctx,
+    payload: { jobId },
+  });
+  assert.equal(doneStatus.ok, true);
+  if (doneStatus.ok) {
+    assert.equal(doneStatus.data.job.status, 'completed');
+    assert.equal(doneStatus.data.job.recordsCollected, 120);
+    assert.equal(doneStatus.data.evaluation?.scopeSummary.evaluated, 120);
+    assert.equal(doneStatus.data.evaluation?.state, 'ready_for_review');
+  }
+
+  // Start another async run and cancel it mid-flight
+  const started2 = await harness.resolvers.runEvaluation({
+    context: ctx,
+    payload: { controlId: 'ctl_async_kan', pageSize: 50 },
+  });
+  assert.equal(started2.ok, true);
+  if (!started2.ok) return;
+
+  const cancelled = await harness.resolvers.cancelEvaluation({
+    context: ctx,
+    payload: { jobId: started2.data.job.jobId },
+  });
+  assert.equal(cancelled.ok, true);
+  if (cancelled.ok) {
+    assert.equal(cancelled.data.cancelRequested, true);
+  }
+
+  // Next queued event sees cancelRequested and terminates cleanly
+  const queuedNext = harness.queue.shift()!;
+  await harness.processEvent({ body: queuedNext });
+
+  const afterCancel = await harness.resolvers.getJobStatus({
+    context: ctx,
+    payload: { jobId: started2.data.job.jobId },
+  });
+  assert.equal(afterCancel.ok, true);
+  if (afterCancel.ok) {
+    assert.equal(afterCancel.data.job.status, 'cancelled');
+  }
+});
+
+// ============================================================================
+// 4. Shared Read-Only Tool Parity via `invokeReadOnlyTool`
+// ============================================================================
+
+test('invokeReadOnlyTool matches UI ControlDetail evaluation output identically', async () => {
+  const harness = createResolverHarness();
+  const ctx = makeContext();
+
+  await harness.resolvers.createControl({
+    context: ctx,
+    payload: makeControlPayload('ctl_parity'),
+  });
+  await harness.resolvers.runEvaluation({
+    context: ctx,
+    payload: { controlId: 'ctl_parity' },
+  });
+
+  const detailRes = await harness.resolvers.getControlDetail({
+    context: ctx,
+    payload: { controlId: 'ctl_parity' },
+  });
+  const toolRes = await harness.resolvers.invokeReadOnlyTool({
+    context: ctx,
+    payload: {
+      tool: 'check_control_status',
+      input: { controlId: 'ctl_parity' },
+    },
+  });
+
+  assert.equal(detailRes.ok, true);
+  assert.equal(toolRes.ok, true);
+  if (!detailRes.ok || !toolRes.ok) return;
+
+  const uiEval = detailRes.data.latestEvaluation!;
+  const toolData = toolRes.data as {
+    state: string;
+    confidence: string;
+    priority: string;
+    counts: typeof uiEval.counts;
+    evaluationId: string;
+  };
+
+  assert.equal(toolData.evaluationId, uiEval.id);
+  assert.equal(toolData.state, uiEval.state);
+  assert.equal(toolData.confidence, uiEval.confidence);
+  assert.equal(toolData.priority, uiEval.priority);
+  assert.deepEqual(toolData.counts, uiEval.counts);
+});
+
+// ============================================================================
+// 5. Tenant Isolation, Graceful 403 Degradation, Zod Validation & Registration
+// ============================================================================
+
+test('resolvers enforce cloudId tenant isolation, redact secrets on error, degrade cleanly on 403, and register on ForgeResolver', async () => {
+  const sharedKv = new InMemoryKvStore();
+  const harness = createResolverHarness({ kvStore: sharedKv });
+
+  // Missing cloudId fails closed
+  const missingTenant = await harness.resolvers.listControls({ context: {} });
+  assert.equal(missingTenant.ok, false);
+  if (!missingTenant.ok) {
+    assert.equal(missingTenant.error.code, 'invalid_key');
+  }
+
+  // Tenant A creates a control -> Tenant B sees 0 controls
+  await harness.resolvers.createControl({
+    context: makeContext(SITE_A),
+    payload: makeControlPayload('ctl_tenant_a'),
+  });
+  const listA = await harness.resolvers.listControls({ context: makeContext(SITE_A) });
+  const listB = await harness.resolvers.listControls({ context: makeContext(SITE_B) });
+  assert.equal(listA.ok, true);
+  assert.equal(listB.ok, true);
+  if (listA.ok && listB.ok) {
+    assert.equal(listA.data.length, 1);
+    assert.equal(listB.data.length, 0);
+  }
+
+  // Strict Zod validation rejects bad project key in previewJiraScope
+  const badPreview = await harness.resolvers.previewJiraScope({
+    context: makeContext(SITE_A),
+    payload: { scope: { projects: ['not a valid key!!'] } },
+  });
+  assert.equal(badPreview.ok, false);
+  if (!badPreview.ok) {
+    assert.equal(badPreview.error.code, 'validation_error');
+  }
+
+  // Graceful degradation on HTTP 403 with secret redaction
+  const restrictedHarness = createResolverHarness({
+    failJiraWithStatus: 403,
+    failJiraMessage: 'Authorization: Bearer leaked_secret_token_987654321 denied',
+  });
+  const restrictedWs = await restrictedHarness.resolvers.getWorkspaceContext({
+    context: makeContext(SITE_A),
+  });
+  assert.equal(restrictedWs.ok, true);
+  if (restrictedWs.ok) {
+    assert.equal(restrictedWs.data.jiraConnected, false);
+    assert.ok(restrictedWs.data.jiraError?.includes('[REDACTED]'));
+    assert.ok(!restrictedWs.data.jiraError?.includes('leaked_secret_token'));
+  }
+
+  // registerControlTraceResolvers registers every resolver key onto `@forge/resolver`
+  const registeredKeys: string[] = [];
+  const fakeForgeResolver: ForgeResolverLike = {
+    define(key) {
+      registeredKeys.push(key);
+    },
+  };
+  registerControlTraceResolvers(fakeForgeResolver, harness.getDeps);
+  assert.ok(registeredKeys.includes('getWorkspaceContext'));
+  assert.ok(registeredKeys.includes('runEvaluation'));
+  assert.ok(registeredKeys.includes('getJobStatus'));
+  assert.ok(registeredKeys.includes('invokeReadOnlyTool'));
+  assert.equal(registeredKeys.length, 16);
+});

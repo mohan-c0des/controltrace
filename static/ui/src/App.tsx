@@ -1,82 +1,2255 @@
-import { useState } from 'react';
-import { invoke } from '@forge/bridge';
+/**
+ * ControlTrace v3 — Live Jira Project Page Custom UI (WP07C / Gate B)
+ *
+ * Connects directly to the tenant-scoped Forge backend resolvers in
+ * `src/resolvers/index.ts` via `@forge/bridge`.
+ *
+ * Views:
+ * 1. Overview       — Control assurance summary, separate State / Confidence /
+ *                     Priority badges, stale markers, and live Run / Recheck.
+ * 2. Control Detail — Plain-language rule tree, scope & permission note,
+ *                     before/after Recheck Diff, findings with clickable Jira
+ *                     citations, normalized evidence table, history, and live
+ *                     Rovo/MCP read-only tool parity verification.
+ * 3. Create Control — Live Jira metadata discovery, Scope Preview (F02),
+ *                     non-persisted Dry-Run Preview (F03), and rule builder.
+ * 4. Audit Trail    — Monthly-partitioned append-only event log & JSON export.
+ */
 
-export default function App() {
-  const [readOut, setReadOut] = useState<unknown>(null);
-  const [writeOut, setWriteOut] = useState<unknown>(null);
-  const [queueOut, setQueueOut] = useState<unknown>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { invoke, router } from '@forge/bridge';
 
-  const runRead = async () => {
-    setBusy('read');
-    try {
-      setReadOut(await invoke('runReadSpike'));
-    } catch (e) {
-      setReadOut({ error: String(e) });
-    } finally {
-      setBusy(null);
-    }
+// ============================================================================
+// 1. UI View-Model Types (Mirrors `src/resolvers/index.ts` Envelopes)
+// ============================================================================
+
+type ControlState =
+  | 'ready_for_review'
+  | 'at_risk'
+  | 'degraded'
+  | 'blocked'
+  | 'insufficient_evidence';
+
+type Confidence = 'high' | 'moderate' | 'low' | 'unknown';
+type Severity = 'low' | 'medium' | 'high' | 'critical';
+type Outcome = 'pass' | 'fail' | 'unknown' | 'not_applicable';
+
+type ResolverResponse<T> =
+  | { ok: true; data: T }
+  | { ok: false; error: { code: string; message: string; issues?: string[] } };
+
+interface JiraProject {
+  id: string;
+  key: string;
+  name: string;
+}
+
+interface JiraIssueType {
+  id: string;
+  name: string;
+  subtask: boolean;
+}
+
+interface JiraLinkType {
+  id: string;
+  name: string;
+  inward: string;
+  outward: string;
+}
+
+interface JiraFieldMeta {
+  id: string;
+  name: string;
+  custom: boolean;
+}
+
+interface WorkspaceContextData {
+  siteId: string;
+  siteBaseUrl?: string;
+  actor: { accountId: string; displayName: string };
+  extensionProjectKey?: string;
+  extensionIssueKey?: string;
+  jiraConnected: boolean;
+  jiraError?: string;
+  projects: JiraProject[];
+  permissions: Record<string, boolean>;
+  controlCount: number;
+  recentAuditCount: number;
+}
+
+interface JiraMetadataBundle {
+  projects: JiraProject[];
+  fields: JiraFieldMeta[];
+  linkTypes: JiraLinkType[];
+  issueTypes: JiraIssueType[];
+  permissions: Record<string, boolean>;
+}
+
+interface SourceLink {
+  label: string;
+  url?: string;
+  system: string;
+  sourceId: string;
+}
+
+interface Finding {
+  key: string;
+  ruleId: string;
+  ruleType: string;
+  recordId: string;
+  severity: Severity;
+  title: string;
+  explanation: string;
+  status: string;
+  refs: SourceLink[];
+  humanReviewRequired: boolean;
+  uncertaintyNote?: string;
+  excepted?: boolean;
+  reopenedReason?: string;
+}
+
+interface EvaluationResult {
+  id: string;
+  controlId: string;
+  controlVersion: number;
+  evaluatedAt: string;
+  evaluatedBy: string;
+  state: ControlState;
+  confidence: Confidence;
+  confidenceReasons: string[];
+  priority: Severity;
+  priorityReasons: string[];
+  scopeSummary: {
+    matched: number;
+    evaluated: number;
+    omitted: number;
+    truncated: boolean;
+    sources: { system: string; mode: string; count: number; capturedAt: string }[];
+    permissionNote?: string;
   };
-
-  const runWrite = async () => {
-    setBusy('write');
-    try {
-      setWriteOut(await invoke('runWriteSpike'));
-    } catch (e) {
-      setWriteOut({ error: String(e) });
-    } finally {
-      setBusy(null);
-    }
+  counts: {
+    passed: number;
+    failed: number;
+    unknown: number;
+    notApplicable: number;
   };
+  findings: Finding[];
+  incompleteReasons: string[];
+}
 
-  const runQueue = async () => {
-    setBusy('queue');
-    try {
-      const start = (await invoke('startQueueSpike')) as { runId: string; jobId: string };
-      setQueueOut(start);
-      for (let i = 0; i < 10; i++) {
-        await new Promise((r) => setTimeout(r, 1500));
-        const poll = (await invoke('pollQueueSpike', { runId: start.runId })) as { status: string };
-        setQueueOut({ ...start, poll });
-        if (poll.status === 'consumed') break;
+interface EvaluationDiff {
+  fromId: string;
+  toId: string;
+  resolved: string[];
+  introduced: string[];
+  changed: {
+    key: string;
+    ruleId: string;
+    recordId: string;
+    from: Outcome;
+    to: Outcome;
+    reason: string;
+  }[];
+  unchanged: number;
+  stateFrom: ControlState;
+  stateTo: ControlState;
+  confidenceFrom: Confidence;
+  confidenceTo: Confidence;
+}
+
+interface Control {
+  id: string;
+  name: string;
+  statement: string;
+  owner?: string;
+  severity: Severity;
+  reviewWindowDays: number;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+  allowEmptyPopulation: boolean;
+  scope: {
+    jira?: {
+      projects: string[];
+      issueTypes?: string[];
+      jql?: string;
+      dateField?: 'created' | 'updated' | 'resolved';
+      from?: string;
+      to?: string;
+    };
+    populationFilter?: { field: string; op: string; value?: unknown }[];
+    maxRecords: number;
+  };
+  rules: unknown;
+}
+
+interface JobRecord {
+  jobId: string;
+  kind: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  actor: string;
+  controlId?: string;
+  evaluationId?: string;
+  pagesRead: number;
+  recordsCollected: number;
+  truncated: boolean;
+  cancelRequested: boolean;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+interface StaleMarkerRecord {
+  controlId: string;
+  reason: string;
+  triggeredByIssueKey?: string;
+  markedAt: string;
+}
+
+interface ControlOverviewItem {
+  control: Control;
+  ruleDescription: string;
+  latestEvaluation: EvaluationResult | null;
+  activeFindingCount: number;
+  staleMarker: StaleMarkerRecord | null;
+  activeJob: JobRecord | null;
+}
+
+interface EvidenceRecord {
+  id: string;
+  kind: string;
+  key?: string;
+  summary?: string;
+  status?: string;
+  priority?: string;
+  assignee?: string;
+  dueDate?: string;
+  title?: string;
+  provenance: {
+    mode: 'live' | 'imported' | 'manual';
+    system: string;
+    sourceId: string;
+    sourceUrl?: string;
+    capturedAt: string;
+  };
+}
+
+interface StoredHistoryItem {
+  id: string;
+  evaluatedAt: string;
+  evaluatedBy: string;
+  state: ControlState;
+  confidence: Confidence;
+  priority: Severity;
+  counts: EvaluationResult['counts'];
+  compacted?: boolean;
+}
+
+interface ControlDetailData {
+  control: Control;
+  ruleDescription: string;
+  latestEvaluation: EvaluationResult | null;
+  previousEvaluation: EvaluationResult | null;
+  diff: EvaluationDiff | null;
+  evidence: EvidenceRecord[];
+  history: StoredHistoryItem[];
+  staleMarker: StaleMarkerRecord | null;
+  activeJob: JobRecord | null;
+}
+
+interface ScopePreviewData {
+  ok: boolean;
+  jql: string;
+  scannedCount: number;
+  populationCount: number;
+  atLeast: boolean;
+  truncated: boolean;
+  previewIssues: {
+    key: string;
+    issueType: string;
+    summary: string;
+    status: string;
+    priority?: string;
+    assignee?: string;
+    dueDate?: string;
+    url?: string;
+    inPopulation: boolean;
+  }[];
+  error?: { kind: string; message: string };
+}
+
+interface DryRunData {
+  validationErrors: string[];
+  ruleDescription: string;
+  previewResult: EvaluationResult;
+  jql?: string;
+}
+
+interface AuditEvent {
+  id: string;
+  at: string;
+  actor: string;
+  type: string;
+  controlId?: string;
+  evaluationId?: string;
+  target?: string;
+}
+
+interface StartEvaluationResponse {
+  mode: 'sync' | 'async';
+  reusedActiveJob: boolean;
+  job: JobRecord;
+  evaluation?: EvaluationResult;
+  diff?: EvaluationDiff;
+}
+
+interface JobStatusData {
+  job: JobRecord;
+  evaluation?: EvaluationResult | null;
+  diff?: EvaluationDiff | null;
+}
+
+type ActiveTab = 'overview' | 'detail' | 'create' | 'audit';
+
+// ============================================================================
+// 2. Formatting & Badge Styling Helpers
+// ============================================================================
+
+const STATE_LABELS: Record<ControlState, string> = {
+  ready_for_review: 'Ready for review',
+  at_risk: 'At risk',
+  degraded: 'Degraded',
+  blocked: 'Blocked',
+  insufficient_evidence: 'Insufficient evidence',
+};
+
+const CONFIDENCE_LABELS: Record<Confidence, string> = {
+  high: 'High confidence',
+  moderate: 'Moderate confidence',
+  low: 'Low confidence',
+  unknown: 'Unknown confidence',
+};
+
+function formatDateTime(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+async function openExternalUrl(url?: string): Promise<void> {
+  if (!url) return;
+  try {
+    await router.open(url);
+  } catch {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+}
+
+async function callResolver<T>(
+  name: string,
+  payload?: Record<string, unknown>
+): Promise<ResolverResponse<T>> {
+  try {
+    const res = (await invoke(name, payload)) as ResolverResponse<T>;
+    if (!res || typeof res !== 'object' || !('ok' in res)) {
+      return {
+        ok: false,
+        error: {
+          code: 'invalid_response',
+          message: `Unexpected response from resolver "${name}".`,
+        },
+      };
+    }
+    return res;
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        code: 'bridge_error',
+        message: err instanceof Error ? err.message : String(err),
+      },
+    };
+  }
+}
+
+// ============================================================================
+// 3. Builder Form State
+// ============================================================================
+
+interface BuilderRuleDraft {
+  enabled: boolean;
+  id: string;
+  type:
+    | 'owner_required'
+    | 'field_required'
+    | 'link_required'
+    | 'due_date_met'
+    | 'within_sla_days'
+    | 'status_allowed';
+  label: string;
+  severity: Severity;
+  params: Record<string, string | number | boolean | string[]>;
+}
+
+function defaultRuleDrafts(): BuilderRuleDraft[] {
+  return [
+    {
+      enabled: true,
+      id: 'r_owner',
+      type: 'owner_required',
+      label: 'Issue has an assigned owner',
+      severity: 'high',
+      params: { ownerField: 'assignee' },
+    },
+    {
+      enabled: true,
+      id: 'r_due_field',
+      type: 'field_required',
+      label: 'Issue has a due date',
+      severity: 'medium',
+      params: { field: 'duedate' },
+    },
+    {
+      enabled: true,
+      id: 'r_due_met',
+      type: 'due_date_met',
+      label: 'Issue meets its due date',
+      severity: 'high',
+      params: {},
+    },
+    {
+      enabled: false,
+      id: 'r_link',
+      type: 'link_required',
+      label: 'Issue has at least 1 related Jira link',
+      severity: 'medium',
+      params: { linkType: 'Relates', direction: 'any', min: 1 },
+    },
+    {
+      enabled: false,
+      id: 'r_sla_14',
+      type: 'within_sla_days',
+      label: 'Issue resolved within 14 days',
+      severity: 'high',
+      params: { days: 14, from: 'createdAt', to: 'resolvedAt' },
+    },
+  ];
+}
+
+// ============================================================================
+// 4. Main App Component
+// ============================================================================
+
+export function App(): React.ReactElement {
+  const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
+  const [workspace, setWorkspace] = useState<WorkspaceContextData | null>(null);
+  const [controls, setControls] = useState<ControlOverviewItem[]>([]);
+  const [selectedControlId, setSelectedControlId] = useState<string | null>(null);
+  const [controlDetail, setControlDetail] = useState<ControlDetailData | null>(null);
+  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
+
+  const [loadingWorkspace, setLoadingWorkspace] = useState(true);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [busyControlId, setBusyControlId] = useState<string | null>(null);
+  const [activeJob, setActiveJob] = useState<JobRecord | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const [banner, setBanner] = useState<{
+    tone: 'info' | 'success' | 'warning' | 'error';
+    text: string;
+  } | null>(null);
+
+  // Rovo/MCP parity inspector state
+  const [toolParityJson, setToolParityJson] = useState<string | null>(null);
+  const [loadingToolParity, setLoadingToolParity] = useState(false);
+
+  // Builder state
+  const [metadata, setMetadata] = useState<JiraMetadataBundle | null>(null);
+  const [builderName, setBuilderName] = useState(
+    'Critical security issues are owned and scheduled'
+  );
+  const [builderStatement, setBuilderStatement] = useState(
+    'Every in-scope security issue must have an assigned owner, a due date, and meet its target due date.'
+  );
+  const [builderOwner, setBuilderOwner] = useState('');
+  const [builderSeverity, setBuilderSeverity] = useState<Severity>('high');
+  const [builderWindowDays, setBuilderWindowDays] = useState(30);
+  const [builderProjectKey, setBuilderProjectKey] = useState('');
+  const [builderIssueTypes, setBuilderIssueTypes] = useState<string[]>([]);
+  const [builderPriorityFilter, setBuilderPriorityFilter] = useState('');
+  const [builderExtraJql, setBuilderExtraJql] = useState('');
+  const [builderMaxRecords, setBuilderMaxRecords] = useState(200);
+  const [builderGroupOp, setBuilderGroupOp] = useState<'all' | 'any' | 'at_least'>('all');
+  const [builderGroupMin, setBuilderGroupMin] = useState(1);
+  const [builderAllowEmpty, setBuilderAllowEmpty] = useState(false);
+  const [builderRules, setBuilderRules] = useState<BuilderRuleDraft[]>(defaultRuleDrafts);
+  const [scopePreview, setScopePreview] = useState<ScopePreviewData | null>(null);
+  const [dryRunResult, setDryRunResult] = useState<DryRunData | null>(null);
+  const [builderBusy, setBuilderBusy] = useState<'preview' | 'dryrun' | 'save' | null>(null);
+
+  // Audit filter state
+  const [auditControlFilter, setAuditControlFilter] = useState('');
+  const [exportedAuditJson, setExportedAuditJson] = useState<string | null>(null);
+
+  // --------------------------------------------------------------------------
+  // Loaders
+  // --------------------------------------------------------------------------
+
+  const loadOverview = useCallback(async () => {
+    const res = await callResolver<ControlOverviewItem[]>('listControls');
+    if (res.ok) {
+      setControls(res.data);
+    } else {
+      setBanner({ tone: 'error', text: `Could not load controls: ${res.error.message}` });
+    }
+  }, []);
+
+  const loadControlDetail = useCallback(async (controlId: string) => {
+    setLoadingDetail(true);
+    setToolParityJson(null);
+    const res = await callResolver<ControlDetailData>('getControlDetail', {
+      controlId,
+      historyLimit: 20,
+    });
+    setLoadingDetail(false);
+    if (res.ok) {
+      setControlDetail(res.data);
+      if (res.data.activeJob) {
+        setActiveJob(res.data.activeJob);
       }
-    } catch (e) {
-      setQueueOut({ error: String(e) });
-    } finally {
-      setBusy(null);
+    } else {
+      setBanner({ tone: 'error', text: `Could not load control detail: ${res.error.message}` });
+    }
+  }, []);
+
+  const loadAudit = useCallback(async (controlId?: string) => {
+    const payload: Record<string, unknown> = { limit: 100 };
+    if (controlId) payload.controlId = controlId;
+    const res = await callResolver<AuditEvent[]>('listAuditEvents', payload);
+    if (res.ok) {
+      setAuditEvents(res.data);
+    } else {
+      setBanner({ tone: 'error', text: `Could not load audit trail: ${res.error.message}` });
+    }
+  }, []);
+
+  const loadProjectMetadata = useCallback(async (projectKey?: string) => {
+    const res = await callResolver<JiraMetadataBundle>(
+      'discoverJiraMetadata',
+      projectKey ? { projectKey } : {}
+    );
+    if (res.ok) {
+      setMetadata(res.data);
+    }
+  }, []);
+
+  const bootstrap = useCallback(async () => {
+    setLoadingWorkspace(true);
+    const wsRes = await callResolver<WorkspaceContextData>('getWorkspaceContext');
+    if (wsRes.ok) {
+      setWorkspace(wsRes.data);
+      const defaultProj =
+        wsRes.data.extensionProjectKey || wsRes.data.projects[0]?.key || '';
+      setBuilderProjectKey((prev) => prev || defaultProj);
+      setBuilderOwner((prev) => prev || wsRes.data.actor.displayName);
+      if (wsRes.data.jiraConnected && defaultProj) {
+        void loadProjectMetadata(defaultProj);
+      }
+    } else {
+      setBanner({
+        tone: 'error',
+        text: `Failed to initialize workspace: ${wsRes.error.message}`,
+      });
+    }
+    await loadOverview();
+    setLoadingWorkspace(false);
+  }, [loadOverview, loadProjectMetadata]);
+
+  useEffect(() => {
+    void bootstrap();
+  }, [bootstrap]);
+
+  // Poll active async job until terminal status
+  useEffect(() => {
+    if (!activeJob || (activeJob.status !== 'queued' && activeJob.status !== 'running')) {
+      return;
+    }
+
+    const timer = window.setInterval(async () => {
+      const res = await callResolver<JobStatusData>('getJobStatus', {
+        jobId: activeJob.jobId,
+      });
+      if (!res.ok) return;
+
+      setActiveJob(res.data.job);
+      if (
+        res.data.job.status === 'completed' ||
+        res.data.job.status === 'failed' ||
+        res.data.job.status === 'cancelled'
+      ) {
+        setBusyControlId(null);
+        await loadOverview();
+        if (selectedControlId && selectedControlId === res.data.job.controlId) {
+          await loadControlDetail(selectedControlId);
+        }
+        if (res.data.job.status === 'completed') {
+          setBanner({
+            tone: 'success',
+            text: `Async evaluation completed (${res.data.job.recordsCollected} record(s) across ${res.data.job.pagesRead} page(s)).`,
+          });
+        } else if (res.data.job.status === 'cancelled') {
+          setBanner({
+            tone: 'warning',
+            text: 'Evaluation was cancelled safely. Previous results were preserved.',
+          });
+        } else if (res.data.job.status === 'failed') {
+          setBanner({
+            tone: 'error',
+            text: `Evaluation failed: ${res.data.job.error ?? 'Unknown error'}. Previous results were preserved.`,
+          });
+        }
+      }
+    }, 2000);
+
+    return () => window.clearInterval(timer);
+  }, [activeJob, loadControlDetail, loadOverview, selectedControlId]);
+
+  // --------------------------------------------------------------------------
+  // Actions
+  // --------------------------------------------------------------------------
+
+  const openControl = async (controlId: string) => {
+    setSelectedControlId(controlId);
+    setActiveTab('detail');
+    await loadControlDetail(controlId);
+  };
+
+  const handleRunEvaluation = async (controlId: string) => {
+    setBusyControlId(controlId);
+    setBanner({ tone: 'info', text: 'Running live Jira evaluation...' });
+
+    const res = await callResolver<StartEvaluationResponse>('runEvaluation', {
+      controlId,
+    });
+
+    if (!res.ok) {
+      setBusyControlId(null);
+      setBanner({ tone: 'error', text: `Evaluation error: ${res.error.message}` });
+      return;
+    }
+
+    if (res.data.mode === 'async') {
+      setActiveJob(res.data.job);
+      setBanner({
+        tone: 'info',
+        text: res.data.reusedActiveJob
+          ? `Attached to active evaluation job (${res.data.job.pagesRead} page(s) read).`
+          : `Large scope detected — collecting pages asynchronously (${res.data.job.recordsCollected} records so far)...`,
+      });
+      return;
+    }
+
+    setBusyControlId(null);
+    setActiveJob(null);
+    await loadOverview();
+    if (selectedControlId === controlId) {
+      await loadControlDetail(controlId);
+    }
+
+    if (res.data.evaluation) {
+      const ev = res.data.evaluation;
+      const diffNote = res.data.diff
+        ? ` | Diff: ${res.data.diff.resolved.length} resolved, ${res.data.diff.introduced.length} introduced.`
+        : '';
+      setBanner({
+        tone: ev.state === 'ready_for_review' ? 'success' : 'warning',
+        text: `Evaluation complete: ${STATE_LABELS[ev.state]} (${CONFIDENCE_LABELS[ev.confidence]}). Evaluated ${ev.scopeSummary.evaluated} record(s).${diffNote}`,
+      });
+    } else if (res.data.job.status === 'failed') {
+      setBanner({
+        tone: 'error',
+        text: `Evaluation failed: ${res.data.job.error ?? 'Unknown error'}`,
+      });
     }
   };
+
+  const handleCancelJob = async (jobId: string) => {
+    const res = await callResolver<JobRecord>('cancelEvaluation', { jobId });
+    if (res.ok) {
+      setActiveJob(res.data);
+      setBanner({ tone: 'warning', text: 'Cancellation requested. Waiting for current step to stop...' });
+    } else {
+      setBanner({ tone: 'error', text: `Cancel failed: ${res.error.message}` });
+    }
+  };
+
+  const handleResumeJob = async (jobId: string) => {
+    const res = await callResolver<StartEvaluationResponse>('resumeEvaluation', { jobId });
+    if (res.ok) {
+      setActiveJob(res.data.job);
+      setBanner({ tone: 'info', text: 'Resuming evaluation from last saved cursor...' });
+    } else {
+      setBanner({ tone: 'error', text: `Resume failed: ${res.error.message}` });
+    }
+  };
+
+  const handleDeleteControl = async (controlId: string) => {
+    const res = await callResolver<{ deleted: true }>('deleteControl', { controlId });
+    setConfirmDeleteId(null);
+    if (res.ok) {
+      setBanner({ tone: 'success', text: `Control "${controlId}" deleted.` });
+      if (selectedControlId === controlId) {
+        setSelectedControlId(null);
+        setControlDetail(null);
+        setActiveTab('overview');
+      }
+      await loadOverview();
+    } else {
+      setBanner({ tone: 'error', text: `Delete failed: ${res.error.message}` });
+    }
+  };
+
+  const handleVerifyToolParity = async (controlId: string) => {
+    setLoadingToolParity(true);
+    const res = await callResolver<unknown>('invokeReadOnlyTool', {
+      tool: 'check_control_status',
+      input: { controlId },
+    });
+    setLoadingToolParity(false);
+    if (res.ok) {
+      setToolParityJson(JSON.stringify(res.data, null, 2));
+    } else {
+      setBanner({ tone: 'error', text: `Tool check failed: ${res.error.message}` });
+    }
+  };
+
+  // --------------------------------------------------------------------------
+  // Control Builder Payload Assembly
+  // --------------------------------------------------------------------------
+
+  const buildCandidatePayload = () => {
+    const activeRules = builderRules
+      .filter((r) => r.enabled)
+      .map((r) => ({
+        id: r.id,
+        type: r.type,
+        label: r.label,
+        severity: r.severity,
+        appliesTo: 'jira_issue' as const,
+        params: r.params,
+      }));
+
+    const populationFilter = builderPriorityFilter.trim()
+      ? [{ field: 'priority', op: 'eq' as const, value: builderPriorityFilter.trim() }]
+      : undefined;
+
+    return {
+      name: builderName.trim(),
+      statement: builderStatement.trim(),
+      owner: builderOwner.trim() || undefined,
+      severity: builderSeverity,
+      reviewWindowDays: Math.max(0, Number(builderWindowDays) || 30),
+      scope: {
+        jira: {
+          projects: builderProjectKey ? [builderProjectKey] : [],
+          issueTypes: builderIssueTypes.length > 0 ? builderIssueTypes : undefined,
+          jql: builderExtraJql.trim() || undefined,
+        },
+        populationFilter,
+        maxRecords: Math.max(1, Math.min(2000, Number(builderMaxRecords) || 200)),
+      },
+      rules: {
+        op: builderGroupOp,
+        min: builderGroupOp === 'at_least' ? Math.max(1, builderGroupMin) : undefined,
+        children: activeRules,
+      },
+      allowEmptyPopulation: builderAllowEmpty,
+    };
+  };
+
+  const handlePreviewScope = async () => {
+    if (!builderProjectKey) {
+      setBanner({ tone: 'warning', text: 'Select a Jira project first.' });
+      return;
+    }
+    setBuilderBusy('preview');
+    setScopePreview(null);
+    const candidate = buildCandidatePayload();
+    const res = await callResolver<ScopePreviewData>('previewJiraScope', {
+      scope: candidate.scope.jira,
+      populationFilter: candidate.scope.populationFilter,
+      maxRecords: candidate.scope.maxRecords,
+      previewLimit: 6,
+    });
+    setBuilderBusy(null);
+    if (res.ok) {
+      setScopePreview(res.data);
+      if (!res.data.ok && res.data.error) {
+        setBanner({ tone: 'error', text: `Scope preview error: ${res.data.error.message}` });
+      }
+    } else {
+      setBanner({ tone: 'error', text: `Scope preview failed: ${res.error.message}` });
+    }
+  };
+
+  const handleDryRun = async () => {
+    const candidate = buildCandidatePayload();
+    if (candidate.rules.children.length === 0) {
+      setBanner({ tone: 'warning', text: 'Enable at least one rule before dry-run.' });
+      return;
+    }
+    setBuilderBusy('dryrun');
+    setDryRunResult(null);
+    const res = await callResolver<DryRunData>('dryRunControl', {
+      control: candidate,
+      maxPreviewRecords: 50,
+    });
+    setBuilderBusy(null);
+    if (res.ok) {
+      setDryRunResult(res.data);
+    } else {
+      setBanner({ tone: 'error', text: `Dry-run failed: ${res.error.message}` });
+    }
+  };
+
+  const handleCreateControl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const candidate = buildCandidatePayload();
+    if (!builderProjectKey) {
+      setBanner({ tone: 'warning', text: 'Select a Jira project first.' });
+      return;
+    }
+    if (candidate.rules.children.length === 0) {
+      setBanner({ tone: 'warning', text: 'Enable at least one rule before saving.' });
+      return;
+    }
+
+    setBuilderBusy('save');
+    const res = await callResolver<{ control: Control; ruleDescription: string }>(
+      'createControl',
+      candidate
+    );
+    setBuilderBusy(null);
+
+    if (res.ok) {
+      setBanner({
+        tone: 'success',
+        text: `Control "${res.data.control.name}" saved (v${res.data.control.version}). Running initial live Jira evaluation...`,
+      });
+      await loadOverview();
+      setSelectedControlId(res.data.control.id);
+      setActiveTab('detail');
+      await handleRunEvaluation(res.data.control.id);
+    } else {
+      setBanner({ tone: 'error', text: `Could not create control: ${res.error.message}` });
+    }
+  };
+
+  const handleExportAudit = async () => {
+    const res = await callResolver<{ filename: string; json: string }>(
+      'exportAuditJson',
+      auditControlFilter ? { controlId: auditControlFilter } : {}
+    );
+    if (!res.ok) {
+      setBanner({ tone: 'error', text: `Audit export failed: ${res.error.message}` });
+      return;
+    }
+    setExportedAuditJson(res.data.json);
+    try {
+      const blob = new Blob([res.data.json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = res.data.filename;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      // Download blocked in strict sandbox; JSON is rendered inline below.
+    }
+  };
+
+  // --------------------------------------------------------------------------
+  // Computed Summary Metrics
+  // --------------------------------------------------------------------------
+
+  const summary = useMemo(() => {
+    let ready = 0;
+    let attention = 0;
+    let incomplete = 0;
+    let openFindings = 0;
+
+    for (const item of controls) {
+      openFindings += item.activeFindingCount;
+      const st = item.latestEvaluation?.state;
+      if (st === 'ready_for_review') ready += 1;
+      else if (st === 'degraded' || st === 'at_risk') attention += 1;
+      else if (st === 'blocked' || st === 'insufficient_evidence') incomplete += 1;
+    }
+    return { total: controls.length, ready, attention, incomplete, openFindings };
+  }, [controls]);
+
+  // --------------------------------------------------------------------------
+  // Render
+  // --------------------------------------------------------------------------
 
   return (
-    <div style={{ padding: 24, fontFamily: 'system-ui, sans-serif', maxWidth: 900 }}>
-      <h2>ControlTrace — WP00 Gate 0 Platform Spike</h2>
-      <div style={{ display: 'flex', gap: 12, marginBottom: 20 }}>
-        <button onClick={runRead} disabled={busy !== null}>
-          {busy === 'read' ? 'Running...' : '1. Run Read & Metadata Spike'}
-        </button>
-        <button onClick={runWrite} disabled={busy !== null}>
-          {busy === 'write' ? 'Running...' : '2. Run Write Spike (Jira + Confluence)'}
-        </button>
-        <button onClick={runQueue} disabled={busy !== null}>
-          {busy === 'queue' ? 'Polling...' : '3. Run Async Queue Spike'}
-        </button>
+    <div className="ct-root">
+      <style>{APP_STYLES}</style>
+
+      {/* Top Header */}
+      <header className="ct-header">
+        <div>
+          <div className="ct-brand-row">
+            <span className="ct-logo">CT</span>
+            <div>
+              <h1 className="ct-title">ControlTrace</h1>
+              <p className="ct-subtitle">
+                Deterministic security control readiness &amp; evidence verification inside Jira
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="ct-header-meta">
+          {workspace ? (
+            <>
+              <span
+                className={`ct-pill ${workspace.jiraConnected ? 'ct-pill-pass' : 'ct-pill-fail'}`}
+              >
+                {workspace.jiraConnected ? 'Live Jira Connected' : 'Jira Restricted'}
+              </span>
+              <span className="ct-pill ct-pill-neutral">
+                User: {workspace.actor.displayName}
+              </span>
+              {workspace.extensionProjectKey && (
+                <span className="ct-pill ct-pill-neutral">
+                  Project: {workspace.extensionProjectKey}
+                </span>
+              )}
+            </>
+          ) : (
+            <span className="ct-pill ct-pill-neutral">Connecting to Jira...</span>
+          )}
+        </div>
+      </header>
+
+      {/* Mandatory Non-Certification Readiness Notice */}
+      <div className="ct-disclaimer">
+        ControlTrace provides deterministic readiness evidence for human review. It is not a
+        certification and does not guarantee compliance.
       </div>
 
-      {readOut !== null && (
-        <pre style={{ background: '#f4f5f7', padding: 12, borderRadius: 6, overflowX: 'auto' }}>
-          {JSON.stringify({ readSpike: readOut }, null, 2)}
-        </pre>
+      {/* Jira Connection Error (Graceful Degradation) */}
+      {workspace && !workspace.jiraConnected && workspace.jiraError && (
+        <div className="ct-banner ct-banner-error">
+          <strong>Live Jira access unavailable:</strong> {workspace.jiraError}
+        </div>
       )}
-      {writeOut !== null && (
-        <pre style={{ background: '#f4f5f7', padding: 12, borderRadius: 6, overflowX: 'auto' }}>
-          {JSON.stringify({ writeSpike: writeOut }, null, 2)}
-        </pre>
+
+      {/* Action Feedback Banner */}
+      {banner && (
+        <div className={`ct-banner ct-banner-${banner.tone}`}>
+          <span>{banner.text}</span>
+          <button
+            type="button"
+            className="ct-btn-link"
+            onClick={() => setBanner(null)}
+          >
+            Dismiss
+          </button>
+        </div>
       )}
-      {queueOut !== null && (
-        <pre style={{ background: '#f4f5f7', padding: 12, borderRadius: 6, overflowX: 'auto' }}>
-          {JSON.stringify({ queueSpike: queueOut }, null, 2)}
-        </pre>
+
+      {/* Active Async Job Progress Bar */}
+      {activeJob && (activeJob.status === 'queued' || activeJob.status === 'running') && (
+        <div className="ct-job-bar">
+          <div>
+            <strong>Evaluation in progress</strong> ({activeJob.pagesRead} page(s) read,{' '}
+            {activeJob.recordsCollected} record(s) collected)
+          </div>
+          <button
+            type="button"
+            className="ct-btn ct-btn-secondary"
+            disabled={activeJob.cancelRequested}
+            onClick={() => void handleCancelJob(activeJob.jobId)}
+          >
+            {activeJob.cancelRequested ? 'Cancelling...' : 'Cancel Run'}
+          </button>
+        </div>
+      )}
+
+      {/* Failed Resumable Job Prompt */}
+      {activeJob && activeJob.status === 'failed' && activeJob.recordsCollected > 0 && (
+        <div className="ct-job-bar ct-job-bar-warn">
+          <div>
+            <strong>Previous run paused after page {activeJob.pagesRead}:</strong>{' '}
+            {activeJob.error ?? 'Transient error'}
+          </div>
+          <button
+            type="button"
+            className="ct-btn ct-btn-primary"
+            onClick={() => void handleResumeJob(activeJob.jobId)}
+          >
+            Resume From Cursor
+          </button>
+        </div>
+      )}
+
+      {/* Navigation Tabs */}
+      <nav className="ct-tabs" aria-label="ControlTrace sections">
+        <button
+          type="button"
+          className={`ct-tab ${activeTab === 'overview' ? 'ct-tab-active' : ''}`}
+          onClick={() => {
+            setActiveTab('overview');
+            void loadOverview();
+          }}
+        >
+          Controls ({controls.length})
+        </button>
+        <button
+          type="button"
+          className={`ct-tab ${activeTab === 'detail' ? 'ct-tab-active' : ''}`}
+          disabled={!selectedControlId}
+          onClick={() => setActiveTab('detail')}
+        >
+          Control Detail
+        </button>
+        <button
+          type="button"
+          className={`ct-tab ${activeTab === 'create' ? 'ct-tab-active' : ''}`}
+          onClick={() => {
+            setActiveTab('create');
+            if (!metadata && builderProjectKey) {
+              void loadProjectMetadata(builderProjectKey);
+            }
+          }}
+        >
+          + Create Control
+        </button>
+        <button
+          type="button"
+          className={`ct-tab ${activeTab === 'audit' ? 'ct-tab-active' : ''}`}
+          onClick={() => {
+            setActiveTab('audit');
+            void loadAudit(auditControlFilter || undefined);
+          }}
+        >
+          Audit Trail
+        </button>
+      </nav>
+
+      {/* ================================================================== */}
+      {/* TAB 1: OVERVIEW DASHBOARD                                          */}
+      {/* ================================================================== */}
+      {activeTab === 'overview' && (
+        <section className="ct-section">
+          <div className="ct-kpi-grid">
+            <div className="ct-kpi">
+              <span className="ct-kpi-label">Configured Controls</span>
+              <span className="ct-kpi-value">{summary.total}</span>
+            </div>
+            <div className="ct-kpi">
+              <span className="ct-kpi-label">Ready for Review</span>
+              <span className="ct-kpi-value ct-text-pass">{summary.ready}</span>
+            </div>
+            <div className="ct-kpi">
+              <span className="ct-kpi-label">Degraded / At Risk</span>
+              <span className="ct-kpi-value ct-text-fail">{summary.attention}</span>
+            </div>
+            <div className="ct-kpi">
+              <span className="ct-kpi-label">Open Findings</span>
+              <span className="ct-kpi-value">{summary.openFindings}</span>
+            </div>
+          </div>
+
+          <div className="ct-card">
+            <div className="ct-card-head">
+              <h2>Monitored Security Controls</h2>
+              <div className="ct-btn-row">
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary"
+                  onClick={() => void loadOverview()}
+                >
+                  Refresh
+                </button>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-primary"
+                  onClick={() => setActiveTab('create')}
+                >
+                  + New Control
+                </button>
+              </div>
+            </div>
+
+            {loadingWorkspace ? (
+              <p className="ct-muted">Loading Jira workspace and controls...</p>
+            ) : controls.length === 0 ? (
+              <div className="ct-empty">
+                <h3>No controls configured yet</h3>
+                <p className="ct-muted">
+                  Create your first live Jira control using real projects, issue types, and
+                  declarative rules — preview the exact scope before saving.
+                </p>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-primary"
+                  onClick={() => setActiveTab('create')}
+                >
+                  Create Your First Control
+                </button>
+              </div>
+            ) : (
+              <div className="ct-control-list">
+                {controls.map((item) => {
+                  const ev = item.latestEvaluation;
+                  const isBusy = busyControlId === item.control.id;
+                  return (
+                    <div key={item.control.id} className="ct-control-row">
+                      <div className="ct-control-main">
+                        <div className="ct-control-title-row">
+                          <button
+                            type="button"
+                            className="ct-control-name-btn"
+                            onClick={() => void openControl(item.control.id)}
+                          >
+                            {item.control.name}
+                          </button>
+                          <span className="ct-version-tag">v{item.control.version}</span>
+                          {item.staleMarker && (
+                            <span className="ct-pill ct-pill-warn">
+                              May be outdated ({item.staleMarker.triggeredByIssueKey ?? 'changed'})
+                            </span>
+                          )}
+                        </div>
+                        <p className="ct-muted ct-small">{item.control.statement}</p>
+
+                        <div className="ct-badge-row">
+                          {ev ? (
+                            <>
+                              <span className={`ct-pill ct-state-${ev.state}`}>
+                                {STATE_LABELS[ev.state]}
+                              </span>
+                              <span className={`ct-pill ct-conf-${ev.confidence}`}>
+                                {CONFIDENCE_LABELS[ev.confidence]}
+                              </span>
+                              <span className={`ct-pill ct-sev-${ev.priority}`}>
+                                Priority: {ev.priority}
+                              </span>
+                              <span className="ct-meta-inline">
+                                {ev.counts.passed} pass · {ev.counts.failed} fail ·{' '}
+                                {ev.counts.unknown} unknown · Evaluated{' '}
+                                {formatDateTime(ev.evaluatedAt)}
+                              </span>
+                            </>
+                          ) : (
+                            <span className="ct-pill ct-pill-neutral">Not evaluated yet</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="ct-btn-row">
+                        <button
+                          type="button"
+                          className="ct-btn ct-btn-secondary"
+                          onClick={() => void openControl(item.control.id)}
+                        >
+                          Inspect
+                        </button>
+                        <button
+                          type="button"
+                          className="ct-btn ct-btn-primary"
+                          disabled={isBusy}
+                          onClick={() => void handleRunEvaluation(item.control.id)}
+                        >
+                          {isBusy ? 'Running...' : ev ? 'Recheck' : 'Run'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* ================================================================== */}
+      {/* TAB 2: CONTROL DETAIL                                              */}
+      {/* ================================================================== */}
+      {activeTab === 'detail' && (
+        <section className="ct-section">
+          {loadingDetail || !controlDetail ? (
+            <div className="ct-card">
+              <p className="ct-muted">Loading control details...</p>
+            </div>
+          ) : (
+            <>
+              {/* Control Header Card */}
+              <div className="ct-card">
+                <div className="ct-card-head">
+                  <div>
+                    <div className="ct-control-title-row">
+                      <h2>{controlDetail.control.name}</h2>
+                      <span className="ct-version-tag">v{controlDetail.control.version}</span>
+                    </div>
+                    <p className="ct-muted">{controlDetail.control.statement}</p>
+                  </div>
+                  <div className="ct-btn-row">
+                    <button
+                      type="button"
+                      className="ct-btn ct-btn-primary"
+                      disabled={busyControlId === controlDetail.control.id}
+                      onClick={() => void handleRunEvaluation(controlDetail.control.id)}
+                    >
+                      {busyControlId === controlDetail.control.id
+                        ? 'Evaluating...'
+                        : 'Run Live Recheck'}
+                    </button>
+                    <button
+                      type="button"
+                      className="ct-btn ct-btn-secondary"
+                      disabled={loadingToolParity || !controlDetail.latestEvaluation}
+                      onClick={() => void handleVerifyToolParity(controlDetail.control.id)}
+                    >
+                      {loadingToolParity ? 'Checking...' : 'Verify MCP/Rovo Output'}
+                    </button>
+                    {confirmDeleteId === controlDetail.control.id ? (
+                      <>
+                        <button
+                          type="button"
+                          className="ct-btn ct-btn-danger"
+                          onClick={() => void handleDeleteControl(controlDetail.control.id)}
+                        >
+                          Confirm Delete
+                        </button>
+                        <button
+                          type="button"
+                          className="ct-btn ct-btn-secondary"
+                          onClick={() => setConfirmDeleteId(null)}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="ct-btn ct-btn-secondary"
+                        onClick={() => setConfirmDeleteId(controlDetail.control.id)}
+                      >
+                        Delete
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* State, Confidence & Priority Breakdown */}
+                {controlDetail.latestEvaluation ? (
+                  <div className="ct-detail-grid">
+                    <div className="ct-subbox">
+                      <span className="ct-kpi-label">Control State</span>
+                      <div className="ct-mt-4">
+                        <span
+                          className={`ct-pill ct-state-${controlDetail.latestEvaluation.state}`}
+                        >
+                          {STATE_LABELS[controlDetail.latestEvaluation.state]}
+                        </span>
+                      </div>
+                      <p className="ct-small ct-muted ct-mt-8">
+                        Pass: <strong>{controlDetail.latestEvaluation.counts.passed}</strong> · Fail:{' '}
+                        <strong>{controlDetail.latestEvaluation.counts.failed}</strong> · Unknown:{' '}
+                        <strong>{controlDetail.latestEvaluation.counts.unknown}</strong> · N/A:{' '}
+                        <strong>{controlDetail.latestEvaluation.counts.notApplicable}</strong>
+                      </p>
+                    </div>
+
+                    <div className="ct-subbox">
+                      <span className="ct-kpi-label">Evidence Confidence (Separate)</span>
+                      <div className="ct-mt-4">
+                        <span
+                          className={`ct-pill ct-conf-${controlDetail.latestEvaluation.confidence}`}
+                        >
+                          {CONFIDENCE_LABELS[controlDetail.latestEvaluation.confidence]}
+                        </span>
+                      </div>
+                      <ul className="ct-list ct-small ct-mt-8">
+                        {controlDetail.latestEvaluation.confidenceReasons.map((r, i) => (
+                          <li key={i}>{r}</li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <div className="ct-subbox">
+                      <span className="ct-kpi-label">Priority &amp; Scope Accounting</span>
+                      <div className="ct-mt-4">
+                        <span
+                          className={`ct-pill ct-sev-${controlDetail.latestEvaluation.priority}`}
+                        >
+                          Priority: {controlDetail.latestEvaluation.priority}
+                        </span>
+                      </div>
+                      <p className="ct-small ct-muted ct-mt-8">
+                        Matched: {controlDetail.latestEvaluation.scopeSummary.matched} · Evaluated:{' '}
+                        {controlDetail.latestEvaluation.scopeSummary.evaluated} · Omitted:{' '}
+                        {controlDetail.latestEvaluation.scopeSummary.omitted}
+                        {controlDetail.latestEvaluation.scopeSummary.truncated
+                          ? ' (Truncated)'
+                          : ''}
+                      </p>
+                      {controlDetail.latestEvaluation.scopeSummary.permissionNote && (
+                        <p className="ct-small ct-muted">
+                          {controlDetail.latestEvaluation.scopeSummary.permissionNote}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <p className="ct-muted">No evaluation run yet. Click Run Live Recheck above.</p>
+                )}
+
+                {/* Plain-Language Rule Tree */}
+                <div className="ct-subbox ct-mt-12">
+                  <span className="ct-kpi-label">Plain-Language Rule Definition</span>
+                  <pre className="ct-pre">{controlDetail.ruleDescription}</pre>
+                </div>
+              </div>
+
+              {/* Recheck Before/After Diff */}
+              {controlDetail.diff && (
+                <div className="ct-card">
+                  <h3>Latest Recheck Diff (Before → After)</h3>
+                  <div className="ct-badge-row ct-mt-8">
+                    <span className={`ct-pill ct-state-${controlDetail.diff.stateFrom}`}>
+                      Before: {STATE_LABELS[controlDetail.diff.stateFrom]}
+                    </span>
+                    <span>→</span>
+                    <span className={`ct-pill ct-state-${controlDetail.diff.stateTo}`}>
+                      After: {STATE_LABELS[controlDetail.diff.stateTo]}
+                    </span>
+                    <span className="ct-pill ct-pill-pass">
+                      Resolved: {controlDetail.diff.resolved.length}
+                    </span>
+                    <span className="ct-pill ct-pill-fail">
+                      Introduced: {controlDetail.diff.introduced.length}
+                    </span>
+                    <span className="ct-pill ct-pill-neutral">
+                      Unchanged: {controlDetail.diff.unchanged}
+                    </span>
+                  </div>
+                  {controlDetail.diff.changed.length > 0 && (
+                    <ul className="ct-list ct-small ct-mt-8">
+                      {controlDetail.diff.changed.slice(0, 10).map((ch) => (
+                        <li key={`${ch.key}-${ch.to}`}>
+                          <strong>{ch.recordId}</strong> ({ch.ruleId}): {ch.from} →{' '}
+                          <strong>{ch.to}</strong> — {ch.reason}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {/* Shared Rovo/MCP Contract Parity Output */}
+              {toolParityJson && (
+                <div className="ct-card">
+                  <div className="ct-card-head">
+                    <h3>Shared Rovo / Atlassian MCP Contract Output (`check_control_status`)</h3>
+                    <button
+                      type="button"
+                      className="ct-btn-link"
+                      onClick={() => setToolParityJson(null)}
+                    >
+                      Hide
+                    </button>
+                  </div>
+                  <pre className="ct-pre ct-pre-scroll">{toolParityJson}</pre>
+                </div>
+              )}
+
+              {/* Findings Table */}
+              {controlDetail.latestEvaluation && (
+                <div className="ct-card">
+                  <h3>
+                    Findings ({controlDetail.latestEvaluation.findings.length})
+                  </h3>
+                  {controlDetail.latestEvaluation.findings.length === 0 ? (
+                    <p className="ct-muted">
+                      No failing or unknown checks in the latest evaluation.
+                    </p>
+                  ) : (
+                    <div className="ct-table-wrap">
+                      <table className="ct-table">
+                        <thead>
+                          <tr>
+                            <th>Severity</th>
+                            <th>Finding</th>
+                            <th>Status</th>
+                            <th>Evidence Citations</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {controlDetail.latestEvaluation.findings.map((f) => (
+                            <tr key={f.key}>
+                              <td>
+                                <span className={`ct-pill ct-sev-${f.severity}`}>
+                                  {f.severity}
+                                </span>
+                              </td>
+                              <td>
+                                <div className="ct-bold">{f.title}</div>
+                                <div className="ct-small ct-muted">{f.explanation}</div>
+                                {f.uncertaintyNote && (
+                                  <div className="ct-small ct-text-warn">
+                                    {f.uncertaintyNote}
+                                  </div>
+                                )}
+                              </td>
+                              <td>
+                                <span className="ct-pill ct-pill-neutral">{f.status}</span>
+                              </td>
+                              <td>
+                                {f.refs.map((ref, idx) =>
+                                  ref.url ? (
+                                    <button
+                                      key={idx}
+                                      type="button"
+                                      className="ct-btn-link ct-block"
+                                      onClick={() => void openExternalUrl(ref.url)}
+                                    >
+                                      {ref.sourceId} ↗
+                                    </button>
+                                  ) : (
+                                    <div key={idx} className="ct-small">
+                                      {ref.sourceId}
+                                    </div>
+                                  )
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Evaluated Evidence Records */}
+              <div className="ct-card">
+                <h3>Collected Evidence ({controlDetail.evidence.length})</h3>
+                {controlDetail.evidence.length === 0 ? (
+                  <p className="ct-muted">No evidence records captured for this evaluation.</p>
+                ) : (
+                  <div className="ct-table-wrap">
+                    <table className="ct-table">
+                      <thead>
+                        <tr>
+                          <th>Record</th>
+                          <th>Summary / Title</th>
+                          <th>Status</th>
+                          <th>Owner</th>
+                          <th>Due Date</th>
+                          <th>Provenance</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {controlDetail.evidence.slice(0, 50).map((rec) => (
+                          <tr key={rec.id}>
+                            <td>
+                              {rec.provenance.sourceUrl ? (
+                                <button
+                                  type="button"
+                                  className="ct-btn-link"
+                                  onClick={() => void openExternalUrl(rec.provenance.sourceUrl)}
+                                >
+                                  {rec.key ?? rec.provenance.sourceId} ↗
+                                </button>
+                              ) : (
+                                rec.key ?? rec.provenance.sourceId
+                              )}
+                            </td>
+                            <td>{rec.summary ?? rec.title ?? '—'}</td>
+                            <td>{rec.status ?? '—'}</td>
+                            <td>{rec.assignee ?? <span className="ct-text-fail">Unassigned</span>}</td>
+                            <td>{rec.dueDate ?? '—'}</td>
+                            <td>
+                              <span className="ct-pill ct-pill-neutral">
+                                {rec.provenance.mode} · {rec.provenance.system}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </section>
+      )}
+
+      {/* ================================================================== */}
+      {/* TAB 3: CREATE CONTROL (LIVE JIRA BUILDER + SCOPE PREVIEW)          */}
+      {/* ================================================================== */}
+      {activeTab === 'create' && (
+        <section className="ct-section">
+          <form className="ct-card" onSubmit={(e) => void handleCreateControl(e)}>
+            <h2>Create Live Jira Security Control</h2>
+            <p className="ct-muted ct-small">
+              Define scope against your real Jira projects, preview matched issues, dry-run your
+              rule tree, and save.
+            </p>
+
+            <div className="ct-form-grid ct-mt-12">
+              <label className="ct-field">
+                <span>Control Name</span>
+                <input
+                  type="text"
+                  required
+                  value={builderName}
+                  onChange={(e) => setBuilderName(e.target.value)}
+                />
+              </label>
+
+              <label className="ct-field">
+                <span>Control Owner</span>
+                <input
+                  type="text"
+                  value={builderOwner}
+                  onChange={(e) => setBuilderOwner(e.target.value)}
+                  placeholder="Security Ops"
+                />
+              </label>
+
+              <label className="ct-field ct-field-full">
+                <span>Control Statement</span>
+                <textarea
+                  rows={2}
+                  required
+                  value={builderStatement}
+                  onChange={(e) => setBuilderStatement(e.target.value)}
+                />
+              </label>
+
+              <label className="ct-field">
+                <span>Jira Project</span>
+                <select
+                  value={builderProjectKey}
+                  onChange={(e) => {
+                    const nextProj = e.target.value;
+                    setBuilderProjectKey(nextProj);
+                    setBuilderIssueTypes([]);
+                    setScopePreview(null);
+                    if (nextProj) void loadProjectMetadata(nextProj);
+                  }}
+                >
+                  <option value="">Select a Jira project...</option>
+                  {(metadata?.projects ?? workspace?.projects ?? []).map((p) => (
+                    <option key={p.key} value={p.key}>
+                      {p.key} — {p.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="ct-field">
+                <span>Severity</span>
+                <select
+                  value={builderSeverity}
+                  onChange={(e) => setBuilderSeverity(e.target.value as Severity)}
+                >
+                  <option value="critical">Critical</option>
+                  <option value="high">High</option>
+                  <option value="medium">Medium</option>
+                  <option value="low">Low</option>
+                </select>
+              </label>
+
+              <label className="ct-field">
+                <span>Population Filter — Priority (optional)</span>
+                <input
+                  type="text"
+                  value={builderPriorityFilter}
+                  onChange={(e) => setBuilderPriorityFilter(e.target.value)}
+                  placeholder="e.g. High or Critical (leave blank for all)"
+                />
+              </label>
+
+              <label className="ct-field">
+                <span>Max Records Cap</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={2000}
+                  value={builderMaxRecords}
+                  onChange={(e) => setBuilderMaxRecords(Number(e.target.value))}
+                />
+              </label>
+
+              <label className="ct-field ct-field-full">
+                <span>Additional JQL Filter (optional)</span>
+                <input
+                  type="text"
+                  value={builderExtraJql}
+                  onChange={(e) => setBuilderExtraJql(e.target.value)}
+                  placeholder='e.g. labels = "security" AND statusCategory != Done'
+                />
+              </label>
+
+              {metadata && metadata.issueTypes.length > 0 && (
+                <div className="ct-field ct-field-full">
+                  <span>Filter by Issue Types (leave all unchecked to include all types)</span>
+                  <div className="ct-chip-row">
+                    {metadata.issueTypes.map((it) => {
+                      const checked = builderIssueTypes.includes(it.name);
+                      return (
+                        <label key={it.id} className="ct-check-chip">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setBuilderIssueTypes((prev) => [...prev, it.name]);
+                              } else {
+                                setBuilderIssueTypes((prev) =>
+                                  prev.filter((name) => name !== it.name)
+                                );
+                              }
+                            }}
+                          />
+                          <span>{it.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <label className="ct-field">
+                <span>Rule Combination Logic</span>
+                <select
+                  value={builderGroupOp}
+                  onChange={(e) =>
+                    setBuilderGroupOp(e.target.value as 'all' | 'any' | 'at_least')
+                  }
+                >
+                  <option value="all">ALL enabled rules must pass</option>
+                  <option value="any">ANY enabled rule may pass</option>
+                  <option value="at_least">AT LEAST N enabled rules must pass</option>
+                </select>
+              </label>
+
+              {builderGroupOp === 'at_least' ? (
+                <label className="ct-field">
+                  <span>Minimum Passing Rules (N)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={builderRules.length}
+                    value={builderGroupMin}
+                    onChange={(e) => setBuilderGroupMin(Number(e.target.value))}
+                  />
+                </label>
+              ) : (
+                <label className="ct-field">
+                  <span>Evidence Freshness Window (Days)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={365}
+                    value={builderWindowDays}
+                    onChange={(e) => setBuilderWindowDays(Number(e.target.value))}
+                  />
+                </label>
+              )}
+            </div>
+
+            {/* Declarative Rule Picker */}
+            <div className="ct-mt-12">
+              <span className="ct-kpi-label">Declarative Rules</span>
+              <div className="ct-rule-list ct-mt-8">
+                {builderRules.map((rule, idx) => (
+                  <label key={rule.id} className="ct-rule-row">
+                    <input
+                      type="checkbox"
+                      checked={rule.enabled}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setBuilderRules((prev) =>
+                          prev.map((item, i) =>
+                            i === idx ? { ...item, enabled: checked } : item
+                          )
+                        );
+                      }}
+                    />
+                    <div className="ct-rule-info">
+                      <strong>{rule.label}</strong>
+                      <span className="ct-small ct-muted">
+                        ({rule.type} · {rule.severity})
+                      </span>
+                    </div>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <label className="ct-check-inline ct-mt-12">
+              <input
+                type="checkbox"
+                checked={builderAllowEmpty}
+                onChange={(e) => setBuilderAllowEmpty(e.target.checked)}
+              />
+              <span>
+                Allow empty population (if unchecked, 0 matching issues yields Insufficient
+                Evidence)
+              </span>
+            </label>
+
+            {/* Builder Actions */}
+            <div className="ct-btn-row ct-mt-16">
+              <button
+                type="button"
+                className="ct-btn ct-btn-secondary"
+                disabled={builderBusy !== null}
+                onClick={() => void handlePreviewScope()}
+              >
+                {builderBusy === 'preview' ? 'Previewing...' : '1. Preview Live Scope'}
+              </button>
+              <button
+                type="button"
+                className="ct-btn ct-btn-secondary"
+                disabled={builderBusy !== null}
+                onClick={() => void handleDryRun()}
+              >
+                {builderBusy === 'dryrun' ? 'Running Dry-Run...' : '2. Dry-Run Preview'}
+              </button>
+              <button
+                type="submit"
+                className="ct-btn ct-btn-primary"
+                disabled={builderBusy !== null}
+              >
+                {builderBusy === 'save' ? 'Saving...' : '3. Save & Evaluate Control'}
+              </button>
+            </div>
+          </form>
+
+          {/* Scope Preview Result */}
+          {scopePreview && (
+            <div className="ct-card">
+              <h3>Live Jira Scope Preview</h3>
+              <p className="ct-small ct-muted">
+                JQL: <code>{scopePreview.jql || '—'}</code>
+              </p>
+              {scopePreview.ok ? (
+                <>
+                  <p className="ct-mt-8">
+                    Matched <strong>{scopePreview.scannedCount}</strong> issue(s);{' '}
+                    <strong>
+                      {scopePreview.atLeast ? 'at least ' : ''}
+                      {scopePreview.populationCount}
+                    </strong>{' '}
+                    in evaluated population.
+                  </p>
+                  {scopePreview.previewIssues.length > 0 && (
+                    <ul className="ct-list ct-small ct-mt-8">
+                      {scopePreview.previewIssues.map((iss) => (
+                        <li key={iss.key}>
+                          <strong>{iss.key}</strong> [{iss.issueType} · {iss.status}] —{' '}
+                          {iss.summary} (Assignee: {iss.assignee ?? 'Unassigned'}, Due:{' '}
+                          {iss.dueDate ?? 'None'})
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </>
+              ) : (
+                <p className="ct-text-fail">{scopePreview.error?.message}</p>
+              )}
+            </div>
+          )}
+
+          {/* Dry-Run Preview Result */}
+          {dryRunResult && (
+            <div className="ct-card">
+              <h3>Non-Persisted Dry-Run Preview</h3>
+              <div className="ct-badge-row ct-mt-8">
+                <span className={`ct-pill ct-state-${dryRunResult.previewResult.state}`}>
+                  {STATE_LABELS[dryRunResult.previewResult.state]}
+                </span>
+                <span className={`ct-pill ct-conf-${dryRunResult.previewResult.confidence}`}>
+                  {CONFIDENCE_LABELS[dryRunResult.previewResult.confidence]}
+                </span>
+                <span className="ct-meta-inline">
+                  Pass: {dryRunResult.previewResult.counts.passed} · Fail:{' '}
+                  {dryRunResult.previewResult.counts.failed} · Unknown:{' '}
+                  {dryRunResult.previewResult.counts.unknown}
+                </span>
+              </div>
+              <pre className="ct-pre ct-mt-8">{dryRunResult.ruleDescription}</pre>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ================================================================== */}
+      {/* TAB 4: AUDIT TRAIL                                                 */}
+      {/* ================================================================== */}
+      {activeTab === 'audit' && (
+        <section className="ct-section">
+          <div className="ct-card">
+            <div className="ct-card-head">
+              <h2>Tenant Audit Trail</h2>
+              <div className="ct-btn-row">
+                <select
+                  value={auditControlFilter}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setAuditControlFilter(val);
+                    void loadAudit(val || undefined);
+                  }}
+                >
+                  <option value="">All controls</option>
+                  {controls.map((c) => (
+                    <option key={c.control.id} value={c.control.id}>
+                      {c.control.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary"
+                  onClick={() => void loadAudit(auditControlFilter || undefined)}
+                >
+                  Refresh
+                </button>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-primary"
+                  onClick={() => void handleExportAudit()}
+                >
+                  Export JSON
+                </button>
+              </div>
+            </div>
+
+            {auditEvents.length === 0 ? (
+              <p className="ct-muted">No audit events recorded yet.</p>
+            ) : (
+              <div className="ct-table-wrap">
+                <table className="ct-table">
+                  <thead>
+                    <tr>
+                      <th>Timestamp</th>
+                      <th>Event</th>
+                      <th>Actor</th>
+                      <th>Control</th>
+                      <th>Target</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {auditEvents.map((ev) => (
+                      <tr key={ev.id}>
+                        <td className="ct-small">{formatDateTime(ev.at)}</td>
+                        <td>
+                          <span className="ct-pill ct-pill-neutral">{ev.type}</span>
+                        </td>
+                        <td className="ct-small">{ev.actor}</td>
+                        <td className="ct-small">{ev.controlId ?? '—'}</td>
+                        <td className="ct-small">{ev.target ?? ev.evaluationId ?? '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {exportedAuditJson && (
+              <div className="ct-mt-12">
+                <div className="ct-card-head">
+                  <h3>Exported Audit JSON</h3>
+                  <button
+                    type="button"
+                    className="ct-btn-link"
+                    onClick={() => setExportedAuditJson(null)}
+                  >
+                    Hide
+                  </button>
+                </div>
+                <pre className="ct-pre ct-pre-scroll">{exportedAuditJson}</pre>
+              </div>
+            )}
+          </div>
+        </section>
       )}
     </div>
   );
 }
+
+// ============================================================================
+// 5. Scoped Atlassian-Inspired Styles (Zero External CSS Dependencies)
+// ============================================================================
+
+const APP_STYLES = `
+  .ct-root {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, "Helvetica Neue", sans-serif;
+    color: #172B4D;
+    background: #F7F8F9;
+    min-height: 100vh;
+    padding: 20px 24px 40px;
+    box-sizing: border-box;
+  }
+  .ct-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .ct-brand-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .ct-logo {
+    width: 36px;
+    height: 36px;
+    border-radius: 8px;
+    background: #0C66E4;
+    color: #FFFFFF;
+    font-weight: 700;
+    font-size: 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ct-title {
+    margin: 0;
+    font-size: 20px;
+    line-height: 1.2;
+  }
+  .ct-subtitle {
+    margin: 2px 0 0;
+    font-size: 12px;
+    color: #44546F;
+  }
+  .ct-header-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .ct-disclaimer {
+    background: #E9F2FF;
+    border: 1px solid #CCE0FF;
+    color: #0055CC;
+    border-radius: 6px;
+    padding: 8px 12px;
+    font-size: 12px;
+    margin-bottom: 12px;
+  }
+  .ct-banner {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: 6px;
+    font-size: 13px;
+    margin-bottom: 12px;
+  }
+  .ct-banner-info { background: #E9F2FF; border: 1px solid #85B8FF; color: #0055CC; }
+  .ct-banner-success { background: #DCFFF1; border: 1px solid #7EE2B8; color: #216E4E; }
+  .ct-banner-warning { background: #FFF7D6; border: 1px solid #F5CD47; color: #7F5F01; }
+  .ct-banner-error { background: #FFECEB; border: 1px solid #FD9891; color: #AE2E24; }
+
+  .ct-job-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: 6px;
+    background: #FFFFFF;
+    border: 1px solid #0C66E4;
+    margin-bottom: 12px;
+    font-size: 13px;
+  }
+  .ct-job-bar-warn { border-color: #E56910; background: #FFF3EB; }
+
+  .ct-tabs {
+    display: flex;
+    gap: 4px;
+    border-bottom: 2px solid #DFE1E6;
+    margin-bottom: 16px;
+    overflow-x: auto;
+  }
+  .ct-tab {
+    background: transparent;
+    border: none;
+    padding: 10px 16px;
+    font-size: 14px;
+    font-weight: 600;
+    color: #44546F;
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -2px;
+    white-space: nowrap;
+  }
+  .ct-tab:disabled { opacity: 0.45; cursor: not-allowed; }
+  .ct-tab-active {
+    color: #0C66E4;
+    border-bottom-color: #0C66E4;
+  }
+
+  .ct-section { display: flex; flex-direction: column; gap: 16px; }
+  .ct-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 12px;
+  }
+  .ct-kpi {
+    background: #FFFFFF;
+    border: 1px solid #DCDFE4;
+    border-radius: 8px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .ct-kpi-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #626F86;
+  }
+  .ct-kpi-value { font-size: 24px; font-weight: 700; color: #172B4D; }
+
+  .ct-card {
+    background: #FFFFFF;
+    border: 1px solid #DCDFE4;
+    border-radius: 8px;
+    padding: 18px 20px;
+  }
+  .ct-card h2 { margin: 0; font-size: 17px; }
+  .ct-card h3 { margin: 0 0 8px; font-size: 15px; }
+  .ct-card-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+
+  .ct-control-list { display: flex; flex-direction: column; gap: 10px; }
+  .ct-control-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 14px;
+    border: 1px solid #EBECF0;
+    border-radius: 8px;
+    background: #FAFBFC;
+  }
+  .ct-control-main { flex: 1 1 320px; min-width: 0; }
+  .ct-control-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .ct-control-name-btn {
+    background: none;
+    border: none;
+    padding: 0;
+    font-size: 15px;
+    font-weight: 700;
+    color: #0C66E4;
+    cursor: pointer;
+    text-align: left;
+  }
+  .ct-control-name-btn:hover { text-decoration: underline; }
+  .ct-version-tag {
+    font-size: 11px;
+    font-weight: 700;
+    background: #EBECF0;
+    color: #44546F;
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+
+  .ct-badge-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .ct-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .ct-pill-neutral { background: #F1F2F4; color: #44546F; }
+  .ct-pill-pass, .ct-state-ready_for_review, .ct-conf-high { background: #DCFFF1; color: #216E4E; }
+  .ct-pill-warn, .ct-state-at_risk, .ct-conf-moderate, .ct-sev-medium { background: #FFF7D6; color: #7F5F01; }
+  .ct-pill-fail, .ct-state-degraded, .ct-sev-critical { background: #FFECEB; color: #AE2E24; }
+  .ct-state-blocked, .ct-conf-unknown { background: #F3F0FF; color: #5E4DB2; }
+  .ct-state-insufficient_evidence, .ct-conf-low { background: #FFF3EB; color: #A54800; }
+  .ct-sev-high { background: #FFE2BD; color: #974F0C; }
+  .ct-sev-low { background: #E9F2FF; color: #0055CC; }
+
+  .ct-detail-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 12px;
+  }
+  .ct-subbox {
+    background: #F7F8F9;
+    border: 1px solid #EBECF0;
+    border-radius: 6px;
+    padding: 12px;
+  }
+
+  .ct-btn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .ct-btn {
+    border: none;
+    border-radius: 6px;
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .ct-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .ct-btn-primary { background: #0C66E4; color: #FFFFFF; }
+  .ct-btn-primary:hover:not(:disabled) { background: #0055CC; }
+  .ct-btn-secondary { background: #EBECF0; color: #172B4D; }
+  .ct-btn-secondary:hover:not(:disabled) { background: #DCDFE4; }
+  .ct-btn-danger { background: #CA3521; color: #FFFFFF; }
+  .ct-btn-link {
+    background: none;
+    border: none;
+    padding: 0;
+    color: #0C66E4;
+    font-weight: 600;
+    font-size: 12px;
+    cursor: pointer;
+    text-decoration: underline;
+  }
+
+  .ct-form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 12px;
+  }
+  .ct-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #44546F;
+  }
+  .ct-field-full { grid-column: 1 / -1; }
+  .ct-field input, .ct-field select, .ct-field textarea {
+    font-family: inherit;
+    font-size: 13px;
+    padding: 8px 10px;
+    border: 1px solid #C1C7D0;
+    border-radius: 6px;
+    background: #FFFFFF;
+    color: #172B4D;
+  }
+  .ct-chip-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+  .ct-check-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 6px;
+    background: #F1F2F4;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .ct-rule-list { display: flex; flex-direction: column; gap: 8px; }
+  .ct-rule-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid #EBECF0;
+    border-radius: 6px;
+    background: #FAFBFC;
+    cursor: pointer;
+  }
+  .ct-rule-info { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; font-size: 13px; }
+  .ct-check-inline {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: #44546F;
+    cursor: pointer;
+  }
+
+  .ct-table-wrap { overflow-x: auto; }
+  .ct-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  .ct-table th {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 2px solid #DFE1E6;
+    font-size: 11px;
+    text-transform: uppercase;
+    color: #626F86;
+  }
+  .ct-table td {
+    padding: 10px;
+    border-bottom: 1px solid #EBECF0;
+    vertical-align: top;
+  }
+
+  .ct-pre {
+    background: #1D2125;
+    color: #E6EDF3;
+    padding: 12px;
+    border-radius: 6px;
+    font-size: 12px;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    margin: 6px 0 0;
+  }
+  .ct-pre-scroll { max-height: 320px; overflow-y: auto; }
+  .ct-empty { text-align: center; padding: 28px 16px; }
+  .ct-list { margin: 4px 0 0; padding-left: 18px; }
+  .ct-muted { color: #626F86; }
+  .ct-small { font-size: 12px; }
+  .ct-bold { font-weight: 600; }
+  .ct-block { display: block; margin-bottom: 4px; }
+  .ct-meta-inline { font-size: 12px; color: #626F86; }
+  .ct-text-pass { color: #216E4E; }
+  .ct-text-fail { color: #AE2E24; }
+  .ct-text-warn { color: #974F0C; }
+  .ct-mt-4 { margin-top: 4px; }
+  .ct-mt-8 { margin-top: 8px; }
+  .ct-mt-12 { margin-top: 12px; }
+  .ct-mt-16 { margin-top: 16px; }
+`;
+
+export default App;

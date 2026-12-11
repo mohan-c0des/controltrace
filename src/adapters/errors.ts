@@ -13,7 +13,7 @@ import type {
   CollectionError,
   CollectionErrorKind,
   System,
-} from '../domain/types.ts';
+} from '../domain/types';
 
 const MAX_ERROR_MESSAGE_LENGTH = 400;
 

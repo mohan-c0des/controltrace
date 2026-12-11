@@ -17,7 +17,7 @@ import {
   AdapterError,
   classifyHttpError,
   normalizeAdapterError,
-} from '../adapters/errors.ts';
+} from '../adapters/errors';
 
 // ============================================================================
 // 1. Strict Input Validators (Defense-in-Depth Layer 5)

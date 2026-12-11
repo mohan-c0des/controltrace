@@ -25,8 +25,8 @@
     diffEvaluations,
     evaluateControl,
     validateControl,
-    } from '../domain/evaluator.ts';
-    import { collectTargetKinds } from '../domain/population.ts';
+    } from '../domain/evaluator';
+    import { collectTargetKinds } from '../domain/population';
     import type {
     ChangeEvidence,
     CollectionError,
@@ -38,23 +38,23 @@
     Evidence,
     JiraIssueEvidence,
     SourceCollectionStats,
-    } from '../domain/types.ts';
+    } from '../domain/types';
     import {
     buildJqlFromJiraScope,
     collectJiraPage,
     resolveJiraIssuesByKeys,
-    } from '../adapters/jira.ts';
-    import { normalizeAdapterError } from '../adapters/errors.ts';
-    import type { JiraClient } from '../integrations/jiraClient.ts';
+    } from '../adapters/jira';
+    import { normalizeAdapterError } from '../adapters/errors';
+    import type { JiraClient } from '../integrations/jiraClient';
     import type {
     ControlTraceRepositories,
     JobRecord,
-    } from '../storage/repo.ts';
+    } from '../storage/repo';
     import {
     AuditService,
     ServiceNotFoundError,
     type ClockFn,
-    } from './core.ts';
+    } from './core';
 
     // ============================================================================
     // 1. Queue Dispatcher & Optional Source Collector Contracts

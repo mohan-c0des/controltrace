@@ -1,19 +1,20 @@
 modules:
-  jira:projectPage:
-    - key: controltrace-project-page
-      resource: main
-      resolver:
-        function: resolver
-      title: ControlTrace
-  consumer:
-    - key: spike-consumer
-      queue: spike-queue
-      function: spike-worker
-  function:
-    - key: resolver
-      handler: index.handler
-    - key: spike-worker
-      handler: spikeQueue.handler
+     jira:projectPage:
+       - key: controltrace-project-page
+         resource: main
+         resolver:
+           function: resolver
+         title: ControlTrace
+     consumer:
+       - key: controltrace-jobs-consumer
+         queue: controltrace-jobs
+         function: queue-consumer
+     function:
+       - key: resolver
+         handler: index.handler
+       - key: queue-consumer
+         handler: index.queueHandler
+         timeoutSeconds: 120
 
 resources:
   - key: main

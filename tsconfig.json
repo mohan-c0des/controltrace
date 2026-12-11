@@ -1,17 +1,17 @@
 {
-  "compilerOptions": {
-    "target": "ES2022",
-    "module": "ESNext",
-    "moduleResolution": "bundler",
-    "strict": true,
-    "noUncheckedIndexedAccess": true,
-    "noImplicitReturns": true,
-    "esModuleInterop": true,
-    "skipLibCheck": true,
-    "allowImportingTsExtensions": true,
-    "noEmit": true,
-    "types": ["node"]
-  },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts"],
-  "exclude": ["node_modules", "static"]
+"compilerOptions": {
+"target": "ES2022",
+"lib": ["ES2022"],
+"module": "ESNext",
+"moduleResolution": "bundler",
+"types": ["node"],
+"strict": true,
+"esModuleInterop": true,
+"skipLibCheck": true,
+"forceConsistentCasingInFileNames": true,
+"resolveJsonModule": true,
+"isolatedModules": true
+},
+"include": ["src//*.ts", "tests//.ts", "scripts//.ts"],
+"exclude": ["node_modules", "static"]
 }

@@ -21,9 +21,9 @@
  */
 
 import { createHash } from 'node:crypto';
-import { computeFindingKey, isRuleGroup } from './logic4.ts';
-import { selectPopulation } from './population.ts';
-import { evaluateRuleTree } from './rules.ts';
+import { computeFindingKey, isRuleGroup } from './logic4';
+import { selectPopulation } from './population';
+import { evaluateRuleTree } from './rules';
 import {
   bandPriority,
   buildFindings,
@@ -31,7 +31,7 @@ import {
   deriveState,
   planRecommendedActions,
   scoreConfidence,
-} from './scoring.ts';
+} from './scoring';
 import type {
   CheckResult,
   CollectionError,
@@ -50,7 +50,7 @@ import type {
   RuleNode,
   ScopeSummary,
   System,
-} from './types.ts';
+} from './types';
 
 // Re-export plain-language renderer so callers have one domain entry point.
 export { describeRuleNode };
