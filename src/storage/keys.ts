@@ -177,6 +177,20 @@ export const StorageKeys = {
   evaluationIndex(siteId: string, controlId: string): string {
     return buildTenantKey(siteId, 'evalidx', controlId);
   },
+  evaluationDetailChunk(
+    siteId: string,
+    evalId: string,
+    part: 'checks' | 'rollups' | 'findings',
+    chunk: number
+  ): string {
+    if (!Number.isInteger(chunk) || chunk < 0) {
+      throw new StorageError(
+        'invalid_key',
+        `Invalid evaluation detail chunk index "${chunk}".`
+      );
+    }
+    return buildTenantKey(siteId, 'evalpart', evalId, part, String(chunk));
+  },
 
   // Chunked normalized evidence per evaluation (Section 7.6 & 8.4)
   evidenceManifest(siteId: string, evalId: string): string {

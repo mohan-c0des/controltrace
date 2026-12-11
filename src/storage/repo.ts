@@ -22,12 +22,15 @@
 import type {
   ActionRecord,
   AuditEvent,
+  CheckResult,
   Confidence,
   Control,
   ControlState,
   EvaluationResult,
   Evidence,
   ExceptionRecord,
+  Finding,
+  RecordRollup,
   Severity,
   TriageDecision,
 } from '../domain/types.ts';
@@ -80,6 +83,16 @@ export interface CompactedEvaluationRecord {
 }
 
 export type StoredEvaluationRecord = EvaluationResult | CompactedEvaluationRecord;
+
+interface EvaluationDetailChunkMeta {
+  checksChunks: number;
+  rollupsChunks: number;
+  findingsChunks: number;
+}
+
+type PersistedEvaluationRecord =
+  | (EvaluationResult & { _detailChunks?: EvaluationDetailChunkMeta })
+  | CompactedEvaluationRecord;
 
 export function isCompactedEvaluation(
   record: StoredEvaluationRecord
@@ -191,36 +204,36 @@ function removeItem(list: readonly string[], item: string): string[] {
 }
 
 /**
- * Partition normalized Evidence records into byte-bounded chunks so every
+ * Partition any JSON-serializable array into byte-bounded chunks so every
  * KVS `set()` remains well below Forge's 240 KiB per-key limit.
  */
-function splitEvidenceIntoChunks(records: readonly Evidence[]): Evidence[][] {
-  if (records.length === 0) return [];
+function splitArrayIntoChunks<T>(items: readonly T[]): T[][] {
+  if (items.length === 0) return [];
 
-  const chunks: Evidence[][] = [];
-  let currentChunk: Evidence[] = [];
+  const chunks: T[][] = [];
+  let currentChunk: T[] = [];
   let currentBytes = 2; // "[]"
 
-  for (const record of records) {
-    const serialized = JSON.stringify(record);
-    const recordBytes = Buffer.byteLength(serialized, 'utf8') + 1; // + comma
+  for (const item of items) {
+    const serialized = JSON.stringify(item);
+    const itemBytes = Buffer.byteLength(serialized, 'utf8') + 1; // + comma
 
-    if (recordBytes > EVIDENCE_CHUNK_TARGET_BYTES && currentChunk.length === 0) {
-      // Single record is large but still checked by KvStore's 220 KiB guard.
-      chunks.push([record]);
+    if (itemBytes > EVIDENCE_CHUNK_TARGET_BYTES && currentChunk.length === 0) {
+      // Single item is large but still checked by KvStore's 220 KiB guard.
+      chunks.push([item]);
       continue;
     }
 
     if (
       currentChunk.length > 0 &&
-      currentBytes + recordBytes > EVIDENCE_CHUNK_TARGET_BYTES
+      currentBytes + itemBytes > EVIDENCE_CHUNK_TARGET_BYTES
     ) {
       chunks.push(currentChunk);
-      currentChunk = [record];
-      currentBytes = 2 + recordBytes;
+      currentChunk = [item];
+      currentBytes = 2 + itemBytes;
     } else {
-      currentChunk.push(record);
-      currentBytes += recordBytes;
+      currentChunk.push(item);
+      currentBytes += itemBytes;
     }
   }
 
@@ -229,6 +242,14 @@ function splitEvidenceIntoChunks(records: readonly Evidence[]): Evidence[][] {
   }
 
   return chunks;
+}
+
+/**
+ * Partition normalized Evidence records into byte-bounded chunks so every
+ * KVS `set()` remains well below Forge's 240 KiB per-key limit.
+ */
+function splitEvidenceIntoChunks(records: readonly Evidence[]): Evidence[][] {
+  return splitArrayIntoChunks(records);
 }
 
 function toCompactedEvaluation(evalResult: EvaluationResult): CompactedEvaluationRecord {
@@ -347,21 +368,103 @@ export class EvaluationRepository {
     controlId: string,
     evalId: string
   ): Promise<StoredEvaluationRecord | null> {
-    const found = await this.store.get<StoredEvaluationRecord>(
+    const found = await this.store.get<PersistedEvaluationRecord>(
       StorageKeys.evaluation(this.siteId, controlId, evalId)
     );
-    return found ?? null;
+    if (!found) return null;
+    if (isCompactedEvaluation(found)) return found;
+    if (found._detailChunks) {
+      const { _detailChunks: _ignored, ...envelope } = found;
+      return envelope;
+    }
+    return found;
   }
 
   public async getById(
     controlId: string,
     evalId: string
   ): Promise<EvaluationResult | null> {
-    const stored = await this.getStoredById(controlId, evalId);
+    const stored = await this.store.get<PersistedEvaluationRecord>(
+      StorageKeys.evaluation(this.siteId, controlId, evalId)
+    );
     if (!stored || isCompactedEvaluation(stored)) {
       return null;
     }
-    return stored;
+
+    if (!stored._detailChunks) {
+      return stored;
+    }
+
+    const { _detailChunks, ...envelope } = stored;
+    const [checks, recordRollups, findings] = await Promise.all([
+      this.loadDetailChunks<CheckResult>(evalId, 'checks', _detailChunks.checksChunks),
+      this.loadDetailChunks<RecordRollup>(evalId, 'rollups', _detailChunks.rollupsChunks),
+      this.loadDetailChunks<Finding>(evalId, 'findings', _detailChunks.findingsChunks),
+    ]);
+
+    return {
+      ...envelope,
+      checks,
+      recordRollups,
+      findings,
+    };
+  }
+
+  private async saveDetailChunks<T>(
+    evalId: string,
+    part: 'checks' | 'rollups' | 'findings',
+    items: readonly T[]
+  ): Promise<number> {
+    const chunks = splitArrayIntoChunks(items);
+    for (let idx = 0; idx < chunks.length; idx += 1) {
+      const chunk = chunks[idx];
+      if (!chunk) continue;
+      await this.store.set(
+        StorageKeys.evaluationDetailChunk(this.siteId, evalId, part, idx),
+        chunk
+      );
+    }
+    return chunks.length;
+  }
+
+  private async loadDetailChunks<T>(
+    evalId: string,
+    part: 'checks' | 'rollups' | 'findings',
+    chunkCount: number
+  ): Promise<T[]> {
+    if (chunkCount <= 0) return [];
+    const all: T[] = [];
+    for (let idx = 0; idx < chunkCount; idx += 1) {
+      const chunk = await this.store.get<T[]>(
+        StorageKeys.evaluationDetailChunk(this.siteId, evalId, part, idx)
+      );
+      if (Array.isArray(chunk)) {
+        all.push(...chunk);
+      }
+    }
+    return all;
+  }
+
+  private async deleteDetailChunks(
+    evalId: string,
+    meta?: EvaluationDetailChunkMeta
+  ): Promise<void> {
+    if (!meta) return;
+    for (let idx = 0; idx < meta.checksChunks; idx += 1) {
+      await this.store.delete(
+        StorageKeys.evaluationDetailChunk(this.siteId, evalId, 'checks', idx)
+      );
+    }
+    for (let idx = 0; idx < meta.rollupsChunks; idx += 1) {
+      await this.store.delete(
+        StorageKeys.evaluationDetailChunk(this.siteId, evalId, 'rollups', idx)
+      );
+    }
+    for (let idx = 0; idx < meta.findingsChunks; idx += 1) {
+      await this.store.delete(
+        StorageKeys.evaluationDetailChunk(this.siteId, evalId, 'findings', idx)
+      );
+    }
   }
 
   public async getLatest(controlId: string): Promise<EvaluationResult | null> {
@@ -521,6 +624,9 @@ export class EvaluationRepository {
   /**
    * Persist a completed EvaluationResult (and optional evidence array), update
    * the newest-first index, and enforce the 20-full-evaluation retention policy.
+   * Large evaluations (> 120 KiB) automatically offload `checks`, `recordRollups`,
+   * and `findings` into byte-bounded detail chunks to stay safely under Forge
+   * KVS's 240 KiB per-key value limit.
    */
   public async saveEvaluation(
     result: EvaluationResult,
@@ -530,10 +636,43 @@ export class EvaluationRepository {
       await this.saveEvidence(result.id, evidence, result.evaluatedAt);
     }
 
-    await this.store.set(
-      StorageKeys.evaluation(this.siteId, result.controlId, result.id),
-      result
+    // Clean up any prior detail chunks if overwriting the same evalId.
+    const existingRaw = await this.store.get<PersistedEvaluationRecord>(
+      StorageKeys.evaluation(this.siteId, result.controlId, result.id)
     );
+    if (existingRaw && !isCompactedEvaluation(existingRaw) && existingRaw._detailChunks) {
+      await this.deleteDetailChunks(result.id, existingRaw._detailChunks);
+    }
+
+    const totalBytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+    if (totalBytes > EVIDENCE_CHUNK_TARGET_BYTES) {
+      const [checksChunks, rollupsChunks, findingsChunks] = await Promise.all([
+        this.saveDetailChunks(result.id, 'checks', result.checks),
+        this.saveDetailChunks(result.id, 'rollups', result.recordRollups),
+        this.saveDetailChunks(result.id, 'findings', result.findings),
+      ]);
+
+      const persistedEnvelope: PersistedEvaluationRecord = {
+        ...result,
+        checks: [],
+        recordRollups: [],
+        findings: [],
+        _detailChunks: {
+          checksChunks,
+          rollupsChunks,
+          findingsChunks,
+        },
+      };
+      await this.store.set(
+        StorageKeys.evaluation(this.siteId, result.controlId, result.id),
+        persistedEnvelope
+      );
+    } else {
+      await this.store.set(
+        StorageKeys.evaluation(this.siteId, result.controlId, result.id),
+        result
+      );
+    }
 
     const existingIds = await this.listIds(result.controlId);
     const updatedIds = addUniqueFront(
@@ -542,16 +681,26 @@ export class EvaluationRepository {
       MAX_EVALUATION_INDEX_ENTRIES
     );
 
-    // Enforce retention: keep newest 20 in full; compact older ones & delete raw chunks.
+    // Enforce retention: keep newest 20 in full; compact older ones & delete raw/detail chunks.
     for (let i = FULL_EVALUATION_RETENTION; i < updatedIds.length; i += 1) {
       const oldId = updatedIds[i];
       if (!oldId) continue;
-      const oldRec = await this.getStoredById(result.controlId, oldId);
-      if (oldRec && !isCompactedEvaluation(oldRec)) {
+      const oldRaw = await this.store.get<PersistedEvaluationRecord>(
+        StorageKeys.evaluation(this.siteId, result.controlId, oldId)
+      );
+      if (oldRaw && !isCompactedEvaluation(oldRaw)) {
+        const findings = oldRaw._detailChunks
+          ? await this.loadDetailChunks<Finding>(
+              oldId,
+              'findings',
+              oldRaw._detailChunks.findingsChunks
+            )
+          : oldRaw.findings;
         await this.store.set(
           StorageKeys.evaluation(this.siteId, result.controlId, oldId),
-          toCompactedEvaluation(oldRec)
+          toCompactedEvaluation({ ...oldRaw, findings })
         );
+        await this.deleteDetailChunks(oldId, oldRaw._detailChunks);
         await this.deleteEvidence(oldId);
       }
     }
@@ -560,6 +709,12 @@ export class EvaluationRepository {
     const keptSet = new Set(updatedIds);
     for (const staleId of existingIds) {
       if (!keptSet.has(staleId)) {
+        const staleRaw = await this.store.get<PersistedEvaluationRecord>(
+          StorageKeys.evaluation(this.siteId, result.controlId, staleId)
+        );
+        if (staleRaw && !isCompactedEvaluation(staleRaw) && staleRaw._detailChunks) {
+          await this.deleteDetailChunks(staleId, staleRaw._detailChunks);
+        }
         await this.store.delete(
           StorageKeys.evaluation(this.siteId, result.controlId, staleId)
         );
@@ -576,6 +731,12 @@ export class EvaluationRepository {
   public async deleteForControl(controlId: string): Promise<void> {
     const ids = await this.listIds(controlId);
     for (const evalId of ids) {
+      const raw = await this.store.get<PersistedEvaluationRecord>(
+        StorageKeys.evaluation(this.siteId, controlId, evalId)
+      );
+      if (raw && !isCompactedEvaluation(raw) && raw._detailChunks) {
+        await this.deleteDetailChunks(evalId, raw._detailChunks);
+      }
       await this.store.delete(
         StorageKeys.evaluation(this.siteId, controlId, evalId)
       );
