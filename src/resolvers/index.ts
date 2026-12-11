@@ -67,6 +67,12 @@ import {
   type StartEvaluationResult,
 } from '../services/evaluation';
 import {
+  createGovernanceServices,
+  type ConfluenceEvidencePublisherFn,
+  type CreateExceptionInput,
+  type TriageFindingInput,
+} from '../services/remediation';
+import {
   createToolHandlers,
   type StoredDraftPlan,
   type ToolDataProvider,
@@ -113,7 +119,9 @@ export interface ResolverDeps {
   now?: ClockFn;
   pageSize?: number;
   maxPagesPerJob?: number;
-  /** Optional write executor hook plugged in during WP08 for confirmed repair plans. */
+  /** Optional Confluence evidence publisher hook (wired in WP10). */
+  confluencePublisher?: ConfluenceEvidencePublisherFn;
+  /** Optional write executor hook override for confirmed repair plans. */
   executeRepairPlan?: (
     draft: StoredDraftPlan,
     authorization: { authorizedBy: string; confirmationNote?: string }
@@ -348,6 +356,78 @@ const InvokeReadOnlyToolInputSchema = z.object({
   input: z.unknown().optional(),
 });
 
+const TriageFindingInputSchema = z.object({
+  controlId: SafeIdSchema,
+  findingKey: SafeIdSchema,
+  decision: z.enum([
+    'confirm',
+    'accept_risk',
+    'false_positive',
+    'request_evidence',
+    'assign_owner',
+  ]),
+  reason: z.string().trim().max(1000).optional(),
+  expiresAt: z.string().trim().max(40).optional(),
+  owner: z.string().trim().max(120).optional(),
+  evaluationId: SafeIdSchema.optional(),
+});
+
+const ClearFindingTriageInputSchema = z.object({
+  controlId: SafeIdSchema,
+  findingKey: SafeIdSchema,
+});
+
+const ListExceptionsInputSchema = z
+  .object({
+    controlId: SafeIdSchema.optional(),
+  })
+  .default({});
+
+const CreateExceptionInputSchema = z.object({
+  id: SafeIdSchema.optional(),
+  controlId: SafeIdSchema,
+  scope: z.object({
+    repository: z.string().trim().min(1).max(160).optional(),
+    recordIds: z.array(z.string().trim().min(1).max(160)).max(200).optional(),
+  }),
+  reason: z.string().trim().min(3).max(1000),
+  owner: z.string().trim().min(1).max(120),
+  expiresAt: z.string().trim().min(8).max(40),
+  compensatingControl: z.string().trim().max(1000).optional(),
+  sourceUrl: z.string().trim().url().max(500).optional(),
+});
+
+const ApproveExceptionInputSchema = z.object({
+  exceptionId: SafeIdSchema,
+  note: z.string().trim().max(500).optional(),
+});
+
+const ExceptionReasonActionSchema = z.object({
+  exceptionId: SafeIdSchema,
+  reason: z.string().trim().max(500).optional(),
+});
+
+const DraftRepairPlanResolverInputSchema = z.object({
+  controlId: SafeIdSchema,
+  evaluationId: SafeIdSchema.optional(),
+  findingKeys: z.array(SafeIdSchema).max(200).optional(),
+  targetProjectKey: ProjectKeySchema.optional(),
+  targetSpaceKey: z.string().trim().min(1).max(64).optional(),
+  owner: z.string().trim().min(1).max(120).optional(),
+  dueDate: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'Due date must be YYYY-MM-DD.')
+    .optional(),
+  includeConfluenceEvidencePage: z.boolean().optional(),
+});
+
+const ConfirmRepairPlanResolverInputSchema = z.object({
+  planId: SafeIdSchema,
+  confirmed: z.literal(true),
+  confirmationNote: z.string().trim().max(500).optional(),
+});
+
 // ============================================================================
 // 3. View-Model Output Types
 // ============================================================================
@@ -577,6 +657,33 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
     return { core, evaluations };
   }
 
+  function buildGovernance(deps: ResolverDeps) {
+    const core = createCoreServices(deps.repos, deps.now);
+    const governance = createGovernanceServices({
+      repos: deps.repos,
+      audit: core.audit,
+      idempotency: core.idempotency,
+      jiraClient: deps.jiraClient,
+      confluencePublisher: deps.confluencePublisher,
+      now: deps.now,
+    });
+    return { core, governance };
+  }
+
+  async function resolveActorDisplayName(deps: ResolverDeps): Promise<string> {
+    if (deps.jiraClient) {
+      try {
+        const me = await deps.jiraClient.getMyself();
+        if (me.displayName?.trim()) {
+          return me.displayName.trim();
+        }
+      } catch {
+        // Non-fatal: fall back to Forge accountId.
+      }
+    }
+    return deps.actorAccountId;
+  }
+
   const handlers = {
     /**
      * Load initial workspace context: acting user, Jira projects, permissions,
@@ -739,6 +846,8 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
           ? await deps.repos.evaluations.getById(control.id, input.evaluationId)
           : await deps.repos.evaluations.getLatest(control.id);
 
+        const { governance } = buildGovernance(deps);
+
         const [previousEvaluation, evidence, history, triage, exceptions, staleMarker, activeJob] =
           await Promise.all([
             latestEvaluation
@@ -749,7 +858,7 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
               : Promise.resolve([]),
             deps.repos.evaluations.listHistory(control.id, input.historyLimit ?? 20),
             deps.repos.triage.listMap(control.id),
-            deps.repos.exceptions.list(control.id),
+            governance.exceptions.list(control.id),
             deps.repos.jobs.getStaleMarker(control.id),
             getActiveJobForControl(deps.repos, control.id),
           ]);
@@ -1044,6 +1153,151 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
           case 'draft_repair_plan':
             return tools.draftRepairPlan(parsed.input);
         }
+      }),
+
+    /**
+     * Record a finding triage decision (`confirm`, `accept_risk`, `false_positive`,
+     * `request_evidence`, `assign_owner`) anchored to the evidence record hash (F07).
+     */
+    triageFinding: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<TriageDecision>> =>
+      withContext(req, async (deps) => {
+        const parsed = TriageFindingInputSchema.parse(req?.payload ?? {});
+        const { governance } = buildGovernance(deps);
+        return governance.triage.decide(
+          parsed as TriageFindingInput,
+          deps.actorAccountId
+        );
+      }),
+
+    /**
+     * Clear an existing triage decision so a finding returns to `open` on Recheck (F07).
+     */
+    clearFindingTriage: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<{ cleared: boolean }>> =>
+      withContext(req, async (deps) => {
+        const parsed = ClearFindingTriageInputSchema.parse(req?.payload ?? {});
+        const { governance } = buildGovernance(deps);
+        return governance.triage.clear(
+          parsed.controlId,
+          parsed.findingKey,
+          deps.actorAccountId
+        );
+      }),
+
+    /**
+     * List control exceptions with live computed `expiring_soon` / `expired` status (F13).
+     */
+    listExceptions: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<ExceptionRecord[]>> =>
+      withContext(req, async (deps) => {
+        const parsed = ListExceptionsInputSchema.parse(req?.payload ?? {});
+        const { governance } = buildGovernance(deps);
+        return governance.exceptions.list(parsed.controlId);
+      }),
+
+    /**
+     * Request a scoped, time-bounded exception validated against the control's policy (F13).
+     */
+    createException: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<ExceptionRecord>> =>
+      withContext(req, async (deps) => {
+        const parsed = CreateExceptionInputSchema.parse(req?.payload ?? {});
+        const { governance } = buildGovernance(deps);
+        return governance.exceptions.create(
+          parsed as CreateExceptionInput,
+          deps.actorAccountId
+        );
+      }),
+
+    /**
+     * Approve a requested exception (enforces distinct-approver separation of duties).
+     */
+    approveException: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<ExceptionRecord>> =>
+      withContext(req, async (deps) => {
+        const parsed = ApproveExceptionInputSchema.parse(req?.payload ?? {});
+        const { governance } = buildGovernance(deps);
+        return governance.exceptions.approve(
+          parsed.exceptionId,
+          deps.actorAccountId,
+          parsed.note
+        );
+      }),
+
+    /**
+     * Reject a pending exception request.
+     */
+    rejectException: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<ExceptionRecord>> =>
+      withContext(req, async (deps) => {
+        const parsed = ExceptionReasonActionSchema.parse(req?.payload ?? {});
+        const { governance } = buildGovernance(deps);
+        return governance.exceptions.reject(
+          parsed.exceptionId,
+          deps.actorAccountId,
+          parsed.reason
+        );
+      }),
+
+    /**
+     * Close/revoke an exception early so failures resume counting on Recheck.
+     */
+    closeException: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<ExceptionRecord>> =>
+      withContext(req, async (deps) => {
+        const parsed = ExceptionReasonActionSchema.parse(req?.payload ?? {});
+        const { governance } = buildGovernance(deps);
+        return governance.exceptions.close(
+          parsed.exceptionId,
+          deps.actorAccountId,
+          parsed.reason
+        );
+      }),
+
+    /**
+     * Step 1 of Two-Step Confirmed Remediation: draft a minimal repair plan with
+     * deterministic `planId` and idempotency keys without performing external writes (F08).
+     */
+    draftRepairPlan: (req: ResolverRequest): Promise<ResolverResponse<unknown>> =>
+      withContext(req, async (deps) => {
+        const parsed = DraftRepairPlanResolverInputSchema.parse(req?.payload ?? {});
+        const tools = createToolHandlers(buildToolDataProvider(deps));
+        return tools.draftRepairPlan(parsed);
+      }),
+
+    /**
+     * Step 2 of Two-Step Confirmed Remediation: execute a drafted plan idempotently
+     * after explicit human confirmation, deriving actor identity server-side (F08).
+     */
+    confirmRepairPlan: (req: ResolverRequest): Promise<ResolverResponse<unknown>> =>
+      withContext(req, async (deps) => {
+        const parsed = ConfirmRepairPlanResolverInputSchema.parse(req?.payload ?? {});
+        const { governance } = buildGovernance(deps);
+        const authorizedBy = await resolveActorDisplayName(deps);
+        const tools = createToolHandlers(
+          buildToolDataProvider({
+            repos: deps.repos,
+            now: deps.now,
+            executeRepairPlan:
+              deps.executeRepairPlan ??
+              ((draft, auth) =>
+                governance.remediation.executeRepairPlan(draft, auth)),
+          })
+        );
+        return tools.confirmRepairPlan({
+          planId: parsed.planId,
+          confirmed: parsed.confirmed,
+          authorizedBy,
+          confirmationNote: parsed.confirmationNote,
+        });
       }),
   };
 

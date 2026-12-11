@@ -132,6 +132,8 @@ function createResolverHarness(options: HarnessOptions = {}) {
       ];
 
   const getCurrentIssues = () => (options.getIssues ? options.getIssues() : issues);
+  const createdIssues: { key: string; fields: Record<string, unknown> }[] = [];
+  const createdLinks: { typeName: string; inward: string; outward: string }[] = [];
 
   const transport: JiraTransport = {
     async request(req: JiraTransportRequest): Promise<JiraTransportResponse> {
@@ -176,6 +178,17 @@ function createResolverHarness(options: HarnessOptions = {}) {
         });
       }
 
+      if (req.path.includes('/createmeta/KAN/issuetypes/')) {
+        return jsonResponse(200, {
+          fields: [
+            { fieldId: 'summary', name: 'Summary', required: true },
+            { fieldId: 'description', name: 'Description', required: false },
+            { fieldId: 'labels', name: 'Labels', required: false },
+            { fieldId: 'duedate', name: 'Due date', required: false },
+          ],
+        });
+      }
+
       if (req.path.includes('/createmeta/KAN/issuetypes')) {
         return jsonResponse(200, {
           issueTypes: [
@@ -183,6 +196,31 @@ function createResolverHarness(options: HarnessOptions = {}) {
             { id: '10004', name: 'Bug', subtask: false },
           ],
         });
+      }
+
+      if (req.method === 'POST' && req.path === '/rest/api/3/issue') {
+        const body = (req.body ?? {}) as { fields: Record<string, unknown> };
+        const key = `KAN-${501 + createdIssues.length}`;
+        createdIssues.push({ key, fields: body.fields });
+        return jsonResponse(201, {
+          id: String(80000 + createdIssues.length),
+          key,
+          self: `${SITE_URL}/rest/api/3/issue/${80000 + createdIssues.length}`,
+        });
+      }
+
+      if (req.method === 'POST' && req.path === '/rest/api/3/issueLink') {
+        const body = (req.body ?? {}) as {
+          type?: { name?: string };
+          inwardIssue?: { key?: string };
+          outwardIssue?: { key?: string };
+        };
+        createdLinks.push({
+          typeName: body.type?.name ?? '',
+          inward: body.inwardIssue?.key ?? '',
+          outward: body.outwardIssue?.key ?? '',
+        });
+        return jsonResponse(201, {});
       }
 
       if (req.path.startsWith('/rest/api/3/mypermissions')) {
@@ -255,6 +293,8 @@ function createResolverHarness(options: HarnessOptions = {}) {
     resolvers,
     processEvent,
     getDeps,
+    createdIssues,
+    createdLinks,
     setIssues(next: RawJiraIssueDto[]) {
       issues = next;
     },
@@ -653,5 +693,187 @@ test('resolvers enforce cloudId tenant isolation, redact secrets on error, degra
   assert.ok(registeredKeys.includes('runEvaluation'));
   assert.ok(registeredKeys.includes('getJobStatus'));
   assert.ok(registeredKeys.includes('invokeReadOnlyTool'));
-  assert.equal(registeredKeys.length, 16);
+  assert.ok(registeredKeys.includes('triageFinding'));
+  assert.ok(registeredKeys.includes('createException'));
+  assert.ok(registeredKeys.includes('approveException'));
+  assert.ok(registeredKeys.includes('draftRepairPlan'));
+  assert.ok(registeredKeys.includes('confirmRepairPlan'));
+  assert.equal(registeredKeys.length, 25);
+});
+
+// ============================================================================
+// 6. WP08 Governance Resolvers: Triage, Exceptions & Two-Step Confirmed Writes
+// ============================================================================
+
+test('WP08 resolvers support finding triage, separation-of-duties exceptions, and idempotent two-step Jira remediation', async () => {
+  const harness = createResolverHarness();
+  const devCtx = makeContext(SITE_A, 'acc-dev');
+  const approverCtx = makeContext(SITE_A, 'acc-sec-director');
+
+  // Create control & evaluate -> KAN-2 has no assignee -> degraded with 1 finding
+  await harness.resolvers.createControl({
+    context: devCtx,
+    payload: makeControlPayload('ctl_wp08_live'),
+  });
+  const eval1 = await harness.resolvers.runEvaluation({
+    context: devCtx,
+    payload: { controlId: 'ctl_wp08_live' },
+  });
+  assert.equal(eval1.ok, true);
+  if (!eval1.ok) return;
+  assert.equal(eval1.data.evaluation?.state, 'degraded');
+  const findingKey = eval1.data.evaluation!.findings[0]!.key;
+
+  // 1. Triage as false_positive -> Recheck becomes ready_for_review, then clear -> degraded again
+  const triaged = await harness.resolvers.triageFinding({
+    context: devCtx,
+    payload: {
+      controlId: 'ctl_wp08_live',
+      findingKey,
+      decision: 'false_positive',
+      reason: 'Sandbox ticket excluded from prod policy',
+    },
+  });
+  assert.equal(triaged.ok, true);
+
+  const evalTriaged = await harness.resolvers.runEvaluation({
+    context: devCtx,
+    payload: { controlId: 'ctl_wp08_live' },
+  });
+  assert.equal(evalTriaged.ok, true);
+  if (evalTriaged.ok) {
+    assert.equal(evalTriaged.data.evaluation?.state, 'ready_for_review');
+  }
+
+  const cleared = await harness.resolvers.clearFindingTriage({
+    context: devCtx,
+    payload: { controlId: 'ctl_wp08_live', findingKey },
+  });
+  assert.equal(cleared.ok, true);
+
+  const evalReopened = await harness.resolvers.runEvaluation({
+    context: devCtx,
+    payload: { controlId: 'ctl_wp08_live' },
+  });
+  assert.equal(evalReopened.ok, true);
+  if (evalReopened.ok) {
+    assert.equal(evalReopened.data.evaluation?.state, 'degraded');
+  }
+
+  // 2. Exception lifecycle: create as dev, block self-approval, approve as distinct approver, then close
+  const createdEx = await harness.resolvers.createException({
+    context: devCtx,
+    payload: {
+      controlId: 'ctl_wp08_live',
+      scope: { recordIds: ['KAN-2'] },
+      reason: 'Temporary owner handoff during rotation',
+      owner: 'eng-lead',
+      expiresAt: '2026-12-30',
+      compensatingControl: 'Daily SecOps queue check',
+    },
+  });
+  assert.equal(createdEx.ok, true);
+  if (!createdEx.ok) return;
+  const exceptionId = createdEx.data.id;
+
+  const selfApprove = await harness.resolvers.approveException({
+    context: devCtx,
+    payload: { exceptionId },
+  });
+  assert.equal(selfApprove.ok, false);
+  if (!selfApprove.ok) {
+    assert.equal(selfApprove.error.code, 'validation_error');
+  }
+
+  const approvedEx = await harness.resolvers.approveException({
+    context: approverCtx,
+    payload: { exceptionId, note: 'Approved for rotation window' },
+  });
+  assert.equal(approvedEx.ok, true);
+  if (approvedEx.ok) {
+    assert.equal(approvedEx.data.status, 'active');
+  }
+
+  const evalExcepted = await harness.resolvers.runEvaluation({
+    context: devCtx,
+    payload: { controlId: 'ctl_wp08_live' },
+  });
+  assert.equal(evalExcepted.ok, true);
+  if (evalExcepted.ok) {
+    assert.equal(evalExcepted.data.evaluation?.state, 'ready_for_review');
+  }
+
+  const closedEx = await harness.resolvers.closeException({
+    context: approverCtx,
+    payload: { exceptionId, reason: 'Rotation complete' },
+  });
+  assert.equal(closedEx.ok, true);
+  if (closedEx.ok) {
+    assert.equal(closedEx.data.status, 'closed');
+  }
+
+  // Re-evaluate so KAN-2 is actively failing before drafting repair plan
+  await harness.resolvers.runEvaluation({
+    context: devCtx,
+    payload: { controlId: 'ctl_wp08_live' },
+  });
+
+  // 3. Two-step confirmed Jira remediation (draft -> confirm -> idempotent repeat)
+  const draftRes = await harness.resolvers.draftRepairPlan({
+    context: devCtx,
+    payload: {
+      controlId: 'ctl_wp08_live',
+      targetProjectKey: 'KAN',
+      dueDate: '2026-12-28',
+      includeConfluenceEvidencePage: false,
+    },
+  });
+  assert.equal(draftRes.ok, true);
+  if (!draftRes.ok) return;
+
+  const draft = draftRes.data as {
+    planId: string;
+    requiresExplicitConfirmation: boolean;
+    actions: unknown[];
+  };
+  assert.equal(draft.requiresExplicitConfirmation, true);
+  assert.equal(draft.actions.length, 1);
+  assert.equal(harness.createdIssues.length, 0, 'draftRepairPlan must never write to Jira');
+
+  const confirm1 = await harness.resolvers.confirmRepairPlan({
+    context: approverCtx,
+    payload: {
+      planId: draft.planId,
+      confirmed: true,
+      confirmationNote: 'Create tracked Jira remediation task',
+    },
+  });
+  assert.equal(confirm1.ok, true);
+  if (!confirm1.ok) return;
+
+  const confirmData = confirm1.data as {
+    overallStatus: string;
+    completedCount: number;
+    failedCount: number;
+    authorizedBy: string;
+  };
+  assert.equal(confirmData.overallStatus, 'completed');
+  assert.equal(confirmData.completedCount, 2);
+  assert.equal(confirmData.failedCount, 0);
+  assert.equal(confirmData.authorizedBy, 'Mohan Krishna');
+  assert.equal(harness.createdIssues.length, 1);
+  assert.equal(harness.createdLinks.length, 1);
+  assert.equal(harness.createdLinks[0]?.outward, 'KAN-2');
+
+  // Repeat confirmation -> strictly idempotent (zero duplicate issues or links)
+  const confirm2 = await harness.resolvers.confirmRepairPlan({
+    context: approverCtx,
+    payload: {
+      planId: draft.planId,
+      confirmed: true,
+    },
+  });
+  assert.equal(confirm2.ok, true);
+  assert.equal(harness.createdIssues.length, 1);
+  assert.equal(harness.createdLinks.length, 1);
 });

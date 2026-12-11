@@ -33,6 +33,20 @@ type ControlState =
 type Confidence = 'high' | 'moderate' | 'low' | 'unknown';
 type Severity = 'low' | 'medium' | 'high' | 'critical';
 type Outcome = 'pass' | 'fail' | 'unknown' | 'not_applicable';
+type TriageDecisionKind =
+  | 'confirm'
+  | 'accept_risk'
+  | 'false_positive'
+  | 'request_evidence'
+  | 'assign_owner';
+type ExceptionStatus =
+  | 'requested'
+  | 'approved'
+  | 'active'
+  | 'expiring_soon'
+  | 'expired'
+  | 'rejected'
+  | 'closed';
 
 type ResolverResponse<T> =
   | { ok: true; data: T }
@@ -168,6 +182,12 @@ interface Control {
   createdAt: string;
   updatedAt: string;
   allowEmptyPopulation: boolean;
+  exceptionPolicy?: {
+    allowExceptions: boolean;
+    requireDistinctApprover: boolean;
+    maxDurationDays: number;
+    expiringSoonDays: number;
+  };
   scope: {
     jira?: {
       projects: string[];
@@ -246,6 +266,90 @@ interface StoredHistoryItem {
   compacted?: boolean;
 }
 
+interface TriageDecision {
+  findingKey: string;
+  decision: TriageDecisionKind;
+  reason?: string;
+  expiresAt?: string;
+  owner?: string;
+  recordHash: string;
+  decidedBy: string;
+  decidedAt: string;
+  evaluationId: string;
+}
+
+interface ExceptionRecord {
+  id: string;
+  controlId: string;
+  scope: {
+    repository?: string;
+    recordIds?: string[];
+  };
+  reason: string;
+  requester?: string;
+  approver?: string;
+  owner?: string;
+  createdAt: string;
+  expiresAt: string;
+  compensatingControl?: string;
+  sourceUrl?: string;
+  status: ExceptionStatus;
+}
+
+interface PlannedActionItem {
+  id: string;
+  idemKey: string;
+  actionType: 'jira_issue' | 'jira_link' | 'confluence_page' | 'confluence_update';
+  ruleId?: string;
+  title: string;
+  description: string;
+  targetProjectKey?: string;
+  targetSpaceKey?: string;
+  affectedRecordIds: string[];
+  affectedFindingKeys: string[];
+  reversible: boolean;
+}
+
+interface DraftRepairPlanData {
+  tool: 'draft_repair_plan';
+  planId: string;
+  controlId: string;
+  controlName: string;
+  evaluationId: string;
+  evaluatedAt: string;
+  state: ControlState;
+  confidence: Confidence;
+  confidenceReasons: string[];
+  requiresExplicitConfirmation: true;
+  draftedAt: string;
+  actions: PlannedActionItem[];
+  uncertaintyNote?: string;
+  nextStepInstruction: string;
+}
+
+interface ExecutedActionResult {
+  idemKey: string;
+  actionType: 'jira_issue' | 'jira_link' | 'confluence_page' | 'confluence_update';
+  status: 'planned' | 'created' | 'failed';
+  targetId?: string;
+  targetUrl?: string;
+  error?: string;
+  createdAt: string;
+}
+
+interface ConfirmRepairPlanData {
+  tool: 'confirm_repair_plan';
+  planId: string;
+  controlId: string;
+  evaluationId: string;
+  authorizedBy: string;
+  executedAt: string;
+  overallStatus: 'completed' | 'partial_failure' | 'failed';
+  completedCount: number;
+  failedCount: number;
+  results: ExecutedActionResult[];
+}
+
 interface ControlDetailData {
   control: Control;
   ruleDescription: string;
@@ -254,6 +358,8 @@ interface ControlDetailData {
   diff: EvaluationDiff | null;
   evidence: EvidenceRecord[];
   history: StoredHistoryItem[];
+  triage: Record<string, TriageDecision>;
+  exceptions: ExceptionRecord[];
   staleMarker: StaleMarkerRecord | null;
   activeJob: JobRecord | null;
 }
@@ -330,6 +436,29 @@ const CONFIDENCE_LABELS: Record<Confidence, string> = {
   low: 'Low confidence',
   unknown: 'Unknown confidence',
 };
+
+const TRIAGE_LABELS: Record<TriageDecisionKind, string> = {
+  confirm: 'Confirm finding',
+  accept_risk: 'Accept risk (time-bounded)',
+  false_positive: 'Mark false positive',
+  request_evidence: 'Request evidence',
+  assign_owner: 'Assign owner',
+};
+
+const EXCEPTION_STATUS_LABELS: Record<ExceptionStatus, string> = {
+  requested: 'Requested',
+  approved: 'Approved',
+  active: 'Active',
+  expiring_soon: 'Expiring soon',
+  expired: 'Expired',
+  rejected: 'Rejected',
+  closed: 'Closed',
+};
+
+function defaultFutureDate(daysFromNow: number): string {
+  const target = new Date(Date.now() + daysFromNow * 24 * 60 * 60 * 1000);
+  return target.toISOString().slice(0, 10);
+}
 
 function formatDateTime(iso?: string): string {
   if (!iso) return '—';
@@ -471,6 +600,35 @@ export function App(): React.ReactElement {
   const [toolParityJson, setToolParityJson] = useState<string | null>(null);
   const [loadingToolParity, setLoadingToolParity] = useState(false);
 
+  // WP08 Finding Triage state (F07)
+  const [triageTargetKey, setTriageTargetKey] = useState<string | null>(null);
+  const [triageDecision, setTriageDecision] = useState<TriageDecisionKind>('confirm');
+  const [triageReason, setTriageReason] = useState('');
+  const [triageExpiresAt, setTriageExpiresAt] = useState(() => defaultFutureDate(14));
+  const [triageOwner, setTriageOwner] = useState('');
+  const [triageBusy, setTriageBusy] = useState(false);
+
+  // WP08 Exception Lifecycle state (F13)
+  const [showExceptionForm, setShowExceptionForm] = useState(false);
+  const [exRecordIds, setExRecordIds] = useState('');
+  const [exRepository, setExRepository] = useState('');
+  const [exOwner, setExOwner] = useState('');
+  const [exExpiresAt, setExExpiresAt] = useState(() => defaultFutureDate(14));
+  const [exReason, setExReason] = useState('');
+  const [exCompensating, setExCompensating] = useState('');
+  const [exBusyId, setExBusyId] = useState<string | null>(null);
+
+  // WP08 Two-Step Confirmed Remediation state (F08)
+  const [showRepairStudio, setShowRepairStudio] = useState(false);
+  const [repairProjectKey, setRepairProjectKey] = useState('');
+  const [repairDueDate, setRepairDueDate] = useState(() => defaultFutureDate(14));
+  const [repairIncludeConfluence, setRepairIncludeConfluence] = useState(false);
+  const [draftPlan, setDraftPlan] = useState<DraftRepairPlanData | null>(null);
+  const [confirmChecked, setConfirmChecked] = useState(false);
+  const [confirmationNote, setConfirmationNote] = useState('');
+  const [confirmResult, setConfirmResult] = useState<ConfirmRepairPlanData | null>(null);
+  const [repairBusy, setRepairBusy] = useState<'draft' | 'confirm' | null>(null);
+
   // Builder state
   const [metadata, setMetadata] = useState<JiraMetadataBundle | null>(null);
   const [builderName, setBuilderName] = useState(
@@ -522,13 +680,19 @@ export function App(): React.ReactElement {
     setLoadingDetail(false);
     if (res.ok) {
       setControlDetail(res.data);
+      const defaultProj =
+        res.data.control.scope.jira?.projects[0] ||
+        workspace?.extensionProjectKey ||
+        workspace?.projects[0]?.key ||
+        '';
+      setRepairProjectKey((prev) => prev || defaultProj);
       if (res.data.activeJob) {
         setActiveJob(res.data.activeJob);
       }
     } else {
       setBanner({ tone: 'error', text: `Could not load control detail: ${res.error.message}` });
     }
-  }, []);
+  }, [workspace?.extensionProjectKey, workspace?.projects]);
 
   const loadAudit = useCallback(async (controlId?: string) => {
     const payload: Record<string, unknown> = { limit: 100 };
@@ -629,6 +793,12 @@ export function App(): React.ReactElement {
   const openControl = async (controlId: string) => {
     setSelectedControlId(controlId);
     setActiveTab('detail');
+    setTriageTargetKey(null);
+    setShowExceptionForm(false);
+    setShowRepairStudio(false);
+    setDraftPlan(null);
+    setConfirmResult(null);
+    setConfirmChecked(false);
     await loadControlDetail(controlId);
   };
 
@@ -728,6 +898,226 @@ export function App(): React.ReactElement {
       setToolParityJson(JSON.stringify(res.data, null, 2));
     } else {
       setBanner({ tone: 'error', text: `Tool check failed: ${res.error.message}` });
+    }
+  };
+
+  // --------------------------------------------------------------------------
+  // WP08 Governance Handlers: Triage, Exceptions & Two-Step Confirmed Writes
+  // --------------------------------------------------------------------------
+
+  const openTriageEditor = (finding: Finding, existing?: TriageDecision) => {
+    setTriageTargetKey(finding.key);
+    setTriageDecision(existing?.decision ?? 'confirm');
+    setTriageReason(existing?.reason ?? '');
+    setTriageExpiresAt(existing?.expiresAt ?? defaultFutureDate(14));
+    setTriageOwner(existing?.owner ?? workspace?.actor.displayName ?? '');
+  };
+
+  const handleSaveTriage = async (andRecheck: boolean) => {
+    if (!controlDetail || !triageTargetKey) return;
+    setTriageBusy(true);
+    const payload: Record<string, unknown> = {
+      controlId: controlDetail.control.id,
+      findingKey: triageTargetKey,
+      decision: triageDecision,
+      evaluationId: controlDetail.latestEvaluation?.id,
+    };
+    if (triageReason.trim()) payload.reason = triageReason.trim();
+    if (triageDecision === 'accept_risk' && triageExpiresAt.trim()) {
+      payload.expiresAt = triageExpiresAt.trim();
+    }
+    if (triageOwner.trim()) payload.owner = triageOwner.trim();
+
+    const res = await callResolver<TriageDecision>('triageFinding', payload);
+    setTriageBusy(false);
+
+    if (!res.ok) {
+      setBanner({ tone: 'error', text: `Triage failed: ${res.error.message}` });
+      return;
+    }
+
+    setTriageTargetKey(null);
+    if (andRecheck) {
+      setBanner({
+        tone: 'info',
+        text: `Triage decision "${TRIAGE_LABELS[res.data.decision]}" saved. Running live Recheck...`,
+      });
+      await handleRunEvaluation(controlDetail.control.id);
+    } else {
+      setBanner({
+        tone: 'success',
+        text: `Triage decision "${TRIAGE_LABELS[res.data.decision]}" saved. Click Run Live Recheck to apply it to the control state.`,
+      });
+      await loadControlDetail(controlDetail.control.id);
+    }
+  };
+
+  const handleClearTriage = async (findingKey: string) => {
+    if (!controlDetail) return;
+    setTriageBusy(true);
+    const res = await callResolver<{ cleared: boolean }>('clearFindingTriage', {
+      controlId: controlDetail.control.id,
+      findingKey,
+    });
+    setTriageBusy(false);
+    if (!res.ok) {
+      setBanner({ tone: 'error', text: `Could not clear triage: ${res.error.message}` });
+      return;
+    }
+    setBanner({
+      tone: 'success',
+      text: 'Triage decision cleared. Run Live Recheck to re-evaluate the finding.',
+    });
+    await loadControlDetail(controlDetail.control.id);
+  };
+
+  const openExceptionFormPrefilled = () => {
+    if (!controlDetail) return;
+    const failingRecordIds = Array.from(
+      new Set(
+        (controlDetail.latestEvaluation?.findings ?? [])
+          .filter((f) => !f.excepted && f.status !== 'false_positive' && f.status !== 'resolved')
+          .map((f) => (f.recordId.startsWith('jira:') ? f.recordId.slice(5) : f.recordId))
+      )
+    );
+    setExRecordIds(failingRecordIds.join(', '));
+    setExRepository('');
+    setExOwner(workspace?.actor.displayName || controlDetail.control.owner || '');
+    setExExpiresAt(defaultFutureDate(14));
+    setExReason('');
+    setExCompensating('');
+    setShowExceptionForm(true);
+  };
+
+  const handleCreateException = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!controlDetail) return;
+
+    const recordIds = exRecordIds
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    setExBusyId('create');
+    const res = await callResolver<ExceptionRecord>('createException', {
+      controlId: controlDetail.control.id,
+      scope: {
+        repository: exRepository.trim() || undefined,
+        recordIds: recordIds.length > 0 ? recordIds : undefined,
+      },
+      reason: exReason.trim(),
+      owner: exOwner.trim(),
+      expiresAt: exExpiresAt.trim(),
+      compensatingControl: exCompensating.trim() || undefined,
+    });
+    setExBusyId(null);
+
+    if (!res.ok) {
+      setBanner({ tone: 'error', text: `Exception request rejected: ${res.error.message}` });
+      return;
+    }
+
+    setShowExceptionForm(false);
+    setBanner({
+      tone: 'success',
+      text: `Exception ${res.data.id} requested (expires ${res.data.expiresAt}). Approval by a distinct approver is required before it overlays failures.`,
+    });
+    await loadControlDetail(controlDetail.control.id);
+  };
+
+  const handleExceptionAction = async (
+    action: 'approve' | 'reject' | 'close',
+    exceptionId: string
+  ) => {
+    if (!controlDetail) return;
+    setExBusyId(exceptionId);
+    const resolverName =
+      action === 'approve'
+        ? 'approveException'
+        : action === 'reject'
+          ? 'rejectException'
+          : 'closeException';
+    const payload =
+      action === 'approve'
+        ? { exceptionId, note: 'Approved via ControlTrace UI' }
+        : { exceptionId, reason: `${action === 'reject' ? 'Rejected' : 'Closed'} via ControlTrace UI` };
+
+    const res = await callResolver<ExceptionRecord>(resolverName, payload);
+    setExBusyId(null);
+
+    if (!res.ok) {
+      setBanner({ tone: 'error', text: `Exception ${action} blocked: ${res.error.message}` });
+      return;
+    }
+
+    setBanner({
+      tone: 'success',
+      text: `Exception ${res.data.id} is now "${EXCEPTION_STATUS_LABELS[res.data.status]}". Click Run Live Recheck to update control assurance state.`,
+    });
+    await loadControlDetail(controlDetail.control.id);
+  };
+
+  const handleDraftRepairPlan = async () => {
+    if (!controlDetail) return;
+    setRepairBusy('draft');
+    setConfirmResult(null);
+    setConfirmChecked(false);
+
+    const payload: Record<string, unknown> = {
+      controlId: controlDetail.control.id,
+      evaluationId: controlDetail.latestEvaluation?.id,
+      includeConfluenceEvidencePage: repairIncludeConfluence,
+    };
+    if (repairProjectKey.trim()) {
+      payload.targetProjectKey = repairProjectKey.trim().toUpperCase();
+    }
+    if (repairDueDate.trim()) {
+      payload.dueDate = repairDueDate.trim();
+    }
+
+    const res = await callResolver<DraftRepairPlanData>('draftRepairPlan', payload);
+    setRepairBusy(null);
+
+    if (!res.ok) {
+      setBanner({ tone: 'error', text: `Draft repair plan failed: ${res.error.message}` });
+      return;
+    }
+
+    setDraftPlan(res.data);
+    setBanner({
+      tone: 'info',
+      text: `Draft plan ${res.data.planId} generated (${res.data.actions.length} planned action(s)). No Jira writes have been made yet.`,
+    });
+  };
+
+  const handleConfirmRepairPlan = async () => {
+    if (!draftPlan || !confirmChecked) return;
+    setRepairBusy('confirm');
+
+    const res = await callResolver<ConfirmRepairPlanData>('confirmRepairPlan', {
+      planId: draftPlan.planId,
+      confirmed: true,
+      confirmationNote: confirmationNote.trim() || undefined,
+    });
+    setRepairBusy(null);
+
+    if (!res.ok) {
+      setBanner({ tone: 'error', text: `Remediation execution failed: ${res.error.message}` });
+      return;
+    }
+
+    setConfirmResult(res.data);
+    setBanner({
+      tone:
+        res.data.overallStatus === 'completed'
+          ? 'success'
+          : res.data.overallStatus === 'partial_failure'
+            ? 'warning'
+            : 'error',
+      text: `Repair plan ${res.data.planId} ${res.data.overallStatus}: ${res.data.completedCount} succeeded, ${res.data.failedCount} failed (authorized by ${res.data.authorizedBy}).`,
+    });
+    if (controlDetail) {
+      await loadControlDetail(controlDetail.control.id);
     }
   };
 
@@ -1219,6 +1609,24 @@ export function App(): React.ReactElement {
                     <button
                       type="button"
                       className="ct-btn ct-btn-secondary"
+                      disabled={!controlDetail.latestEvaluation}
+                      onClick={() => {
+                        const defaultProj =
+                          controlDetail.control.scope.jira?.projects[0] ||
+                          workspace?.extensionProjectKey ||
+                          workspace?.projects[0]?.key ||
+                          '';
+                        if (!repairProjectKey && defaultProj) {
+                          setRepairProjectKey(defaultProj);
+                        }
+                        setShowRepairStudio((prev) => !prev);
+                      }}
+                    >
+                      {showRepairStudio ? 'Hide Repair Plan' : 'Draft Repair Plan'}
+                    </button>
+                    <button
+                      type="button"
+                      className="ct-btn ct-btn-secondary"
                       disabled={loadingToolParity || !controlDetail.latestEvaluation}
                       onClick={() => void handleVerifyToolParity(controlDetail.control.id)}
                     >
@@ -1376,12 +1784,282 @@ export function App(): React.ReactElement {
                 </div>
               )}
 
-              {/* Findings Table */}
+              {/* Two-Step Confirmed Remediation Studio (WP08 F08) */}
+              {showRepairStudio && controlDetail.latestEvaluation && (
+                <div className="ct-card ct-plan-box">
+                  <div className="ct-card-head">
+                    <div>
+                      <h3>Two-Step Confirmed Remediation Plan (Preview → Confirm)</h3>
+                      <p className="ct-small ct-muted">
+                        Step 1 drafts a minimal root-cause plan without modifying Jira. Step 2
+                        creates and links real Jira tasks idempotently only after explicit human
+                        confirmation.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="ct-btn-link"
+                      onClick={() => setShowRepairStudio(false)}
+                    >
+                      Close
+                    </button>
+                  </div>
+
+                  {/* Step 1: Configure & Draft */}
+                  <div className="ct-form-grid">
+                    <label className="ct-field">
+                      <span>Target Jira Project</span>
+                      <select
+                        value={repairProjectKey}
+                        onChange={(e) => {
+                          setRepairProjectKey(e.target.value);
+                          setDraftPlan(null);
+                          setConfirmResult(null);
+                        }}
+                      >
+                        <option value="">Select Jira project...</option>
+                        {(workspace?.projects ?? []).map((p) => (
+                          <option key={p.key} value={p.key}>
+                            {p.key} — {p.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="ct-field">
+                      <span>Target Due Date (optional, YYYY-MM-DD)</span>
+                      <input
+                        type="date"
+                        value={repairDueDate}
+                        onChange={(e) => {
+                          setRepairDueDate(e.target.value);
+                          setDraftPlan(null);
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  <label className="ct-check-inline ct-mt-8">
+                    <input
+                      type="checkbox"
+                      checked={repairIncludeConfluence}
+                      onChange={(e) => {
+                        setRepairIncludeConfluence(e.target.checked);
+                        setDraftPlan(null);
+                      }}
+                    />
+                    <span className="ct-small">
+                      Include Confluence evidence page action (activates in WP10)
+                    </span>
+                  </label>
+
+                  <div className="ct-btn-row ct-mt-12">
+                    <button
+                      type="button"
+                      className="ct-btn ct-btn-primary"
+                      disabled={repairBusy !== null || !repairProjectKey}
+                      onClick={() => void handleDraftRepairPlan()}
+                    >
+                      {repairBusy === 'draft'
+                        ? 'Drafting Plan...'
+                        : 'Step 1: Generate Draft Plan (Read-Only)'}
+                    </button>
+                  </div>
+
+                  {/* Step 2: Review & Confirm */}
+                  {draftPlan && (
+                    <div className="ct-subbox ct-mt-12">
+                      <div className="ct-card-head">
+                        <div>
+                          <strong>Draft Plan Ready: </strong>
+                          <code>{draftPlan.planId}</code>
+                          <div className="ct-small ct-muted ct-mt-4">
+                            {draftPlan.nextStepInstruction}
+                          </div>
+                        </div>
+                        <span className="ct-pill ct-pill-warn">No External Writes Yet</span>
+                      </div>
+
+                      {draftPlan.actions.length === 0 ? (
+                        <p className="ct-small ct-muted">
+                          No actionable remediation items are needed for this evaluation (all
+                          checks are passing, excepted, or triaged).
+                        </p>
+                      ) : (
+                        <>
+                          <div className="ct-rule-list ct-mt-8">
+                            {draftPlan.actions.map((act) => (
+                              <div key={act.idemKey} className="ct-plan-action">
+                                <div className="ct-control-title-row">
+                                  <span className="ct-pill ct-pill-neutral">
+                                    {act.actionType}
+                                  </span>
+                                  <strong>{act.title}</strong>
+                                </div>
+                                <div className="ct-small ct-muted ct-mt-4">
+                                  {act.description}
+                                </div>
+                                <div className="ct-small ct-muted ct-mt-4">
+                                  {act.targetProjectKey && (
+                                    <span>Project: <strong>{act.targetProjectKey}</strong> · </span>
+                                  )}
+                                  Affected records: {act.affectedRecordIds.join(', ') || 'None'} ·{' '}
+                                  Idempotency key: <code>{act.idemKey.slice(0, 12)}</code>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+
+                          <label className="ct-field ct-mt-12">
+                            <span>Confirmation Note (recorded in Jira description &amp; audit log)</span>
+                            <input
+                              type="text"
+                              value={confirmationNote}
+                              onChange={(e) => setConfirmationNote(e.target.value)}
+                              placeholder="e.g. Approved during weekly security triage"
+                            />
+                          </label>
+
+                          <label className="ct-check-inline ct-mt-8">
+                            <input
+                              type="checkbox"
+                              checked={confirmChecked}
+                              onChange={(e) => setConfirmChecked(e.target.checked)}
+                            />
+                            <strong>
+                              I confirm executing {draftPlan.actions.length} planned action(s) in
+                              Jira as {workspace?.actor.displayName ?? 'current user'}
+                            </strong>
+                          </label>
+
+                          <div className="ct-btn-row ct-mt-12">
+                            <button
+                              type="button"
+                              className="ct-btn ct-btn-primary"
+                              disabled={!confirmChecked || repairBusy !== null}
+                              onClick={() => void handleConfirmRepairPlan()}
+                            >
+                              {repairBusy === 'confirm'
+                                ? 'Executing in Jira...'
+                                : 'Step 2: Confirm & Execute in Jira'}
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Step 3: Per-Item Execution Results & Safe Idempotent Retry */}
+                  {confirmResult && (
+                    <div className="ct-subbox ct-mt-12">
+                      <div className="ct-card-head">
+                        <div>
+                          <strong>Execution Outcome: </strong>
+                          <span
+                            className={`ct-pill ${
+                              confirmResult.overallStatus === 'completed'
+                                ? 'ct-pill-pass'
+                                : confirmResult.overallStatus === 'partial_failure'
+                                  ? 'ct-pill-warn'
+                                  : 'ct-pill-fail'
+                            }`}
+                          >
+                            {confirmResult.overallStatus}
+                          </span>
+                          <span className="ct-small ct-muted">
+                            {' '}
+                            · {confirmResult.completedCount} created · {confirmResult.failedCount}{' '}
+                            failed · Authorized by {confirmResult.authorizedBy}
+                          </span>
+                        </div>
+                        {confirmResult.failedCount > 0 && (
+                          <button
+                            type="button"
+                            className="ct-btn ct-btn-secondary"
+                            disabled={repairBusy !== null}
+                            onClick={() => void handleConfirmRepairPlan()}
+                          >
+                            Retry Failed Items (Idempotent)
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="ct-table-wrap">
+                        <table className="ct-table">
+                          <thead>
+                            <tr>
+                              <th>Action</th>
+                              <th>Status</th>
+                              <th>Target</th>
+                              <th>Detail</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {confirmResult.results.map((r) => (
+                              <tr key={`${r.idemKey}-${r.actionType}`}>
+                                <td>
+                                  <span className="ct-pill ct-pill-neutral">{r.actionType}</span>
+                                </td>
+                                <td>
+                                  <span
+                                    className={`ct-pill ${
+                                      r.status === 'created'
+                                        ? 'ct-pill-pass'
+                                        : r.status === 'failed'
+                                          ? 'ct-pill-fail'
+                                          : 'ct-pill-neutral'
+                                    }`}
+                                  >
+                                    {r.status}
+                                  </span>
+                                </td>
+                                <td>
+                                  {r.targetUrl && r.targetId ? (
+                                    <button
+                                      type="button"
+                                      className="ct-btn-link"
+                                      onClick={() => void openExternalUrl(r.targetUrl)}
+                                    >
+                                      {r.targetId} ↗
+                                    </button>
+                                  ) : (
+                                    r.targetId ?? '—'
+                                  )}
+                                </td>
+                                <td className="ct-small">
+                                  {r.error ? (
+                                    <span className="ct-text-fail">{r.error}</span>
+                                  ) : (
+                                    `Completed at ${formatDateTime(r.createdAt)}`
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Findings Table with Inline Triage Controls (WP08 F07) */}
               {controlDetail.latestEvaluation && (
                 <div className="ct-card">
-                  <h3>
-                    Findings ({controlDetail.latestEvaluation.findings.length})
-                  </h3>
+                  <div className="ct-card-head">
+                    <h3>
+                      Findings ({controlDetail.latestEvaluation.findings.length})
+                    </h3>
+                    {controlDetail.latestEvaluation.findings.length > 0 && (
+                      <button
+                        type="button"
+                        className="ct-btn ct-btn-secondary"
+                        onClick={() => setShowRepairStudio(true)}
+                      >
+                        Draft Jira Remediation
+                      </button>
+                    )}
+                  </div>
                   {controlDetail.latestEvaluation.findings.length === 0 ? (
                     <p className="ct-muted">
                       No failing or unknown checks in the latest evaluation.
@@ -1393,56 +2071,428 @@ export function App(): React.ReactElement {
                           <tr>
                             <th>Severity</th>
                             <th>Finding</th>
-                            <th>Status</th>
+                            <th>Status &amp; Triage</th>
                             <th>Evidence Citations</th>
+                            <th>Actions</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {controlDetail.latestEvaluation.findings.map((f) => (
-                            <tr key={f.key}>
-                              <td>
-                                <span className={`ct-pill ct-sev-${f.severity}`}>
-                                  {f.severity}
-                                </span>
-                              </td>
-                              <td>
-                                <div className="ct-bold">{f.title}</div>
-                                <div className="ct-small ct-muted">{f.explanation}</div>
-                                {f.uncertaintyNote && (
-                                  <div className="ct-small ct-text-warn">
-                                    {f.uncertaintyNote}
-                                  </div>
-                                )}
-                              </td>
-                              <td>
-                                <span className="ct-pill ct-pill-neutral">{f.status}</span>
-                              </td>
-                              <td>
-                                {f.refs.map((ref, idx) =>
-                                  ref.url ? (
-                                    <button
-                                      key={idx}
-                                      type="button"
-                                      className="ct-btn-link ct-block"
-                                      onClick={() => void openExternalUrl(ref.url)}
-                                    >
-                                      {ref.sourceId} ↗
-                                    </button>
-                                  ) : (
-                                    <div key={idx} className="ct-small">
-                                      {ref.sourceId}
+                          {controlDetail.latestEvaluation.findings.map((f) => {
+                            const savedTriage = controlDetail.triage?.[f.key];
+                            const isEditing = triageTargetKey === f.key;
+                            return (
+                              <React.Fragment key={f.key}>
+                                <tr>
+                                  <td>
+                                    <span className={`ct-pill ct-sev-${f.severity}`}>
+                                      {f.severity}
+                                    </span>
+                                  </td>
+                                  <td>
+                                    <div className="ct-bold">{f.title}</div>
+                                    <div className="ct-small ct-muted">{f.explanation}</div>
+                                    {f.uncertaintyNote && (
+                                      <div className="ct-small ct-text-warn">
+                                        {f.uncertaintyNote}
+                                      </div>
+                                    )}
+                                    {f.reopenedReason && (
+                                      <div className="ct-small ct-text-fail">
+                                        Auto-reopened: {f.reopenedReason}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td>
+                                    <span className="ct-pill ct-pill-neutral">{f.status}</span>
+                                    {f.excepted && (
+                                      <div className="ct-small ct-text-pass ct-mt-4">
+                                        Covered by active exception
+                                      </div>
+                                    )}
+                                    {savedTriage && (
+                                      <div className="ct-small ct-muted ct-mt-4">
+                                        Triage: <strong>{savedTriage.decision}</strong>
+                                        {savedTriage.expiresAt
+                                          ? ` (exp ${savedTriage.expiresAt})`
+                                          : ''}
+                                        {savedTriage.owner ? ` · Owner: ${savedTriage.owner}` : ''}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td>
+                                    {f.refs.map((ref, idx) =>
+                                      ref.url ? (
+                                        <button
+                                          key={idx}
+                                          type="button"
+                                          className="ct-btn-link ct-block"
+                                          onClick={() => void openExternalUrl(ref.url)}
+                                        >
+                                          {ref.sourceId} ↗
+                                        </button>
+                                      ) : (
+                                        <div key={idx} className="ct-small">
+                                          {ref.sourceId}
+                                        </div>
+                                      )
+                                    )}
+                                  </td>
+                                  <td>
+                                    <div className="ct-btn-row">
+                                      <button
+                                        type="button"
+                                        className="ct-btn ct-btn-secondary ct-btn-xs"
+                                        disabled={triageBusy}
+                                        onClick={() =>
+                                          isEditing
+                                            ? setTriageTargetKey(null)
+                                            : openTriageEditor(f, savedTriage)
+                                        }
+                                      >
+                                        {isEditing ? 'Close' : savedTriage ? 'Edit Triage' : 'Triage'}
+                                      </button>
+                                      {savedTriage && (
+                                        <button
+                                          type="button"
+                                          className="ct-btn-link"
+                                          disabled={triageBusy}
+                                          onClick={() => void handleClearTriage(f.key)}
+                                        >
+                                          Clear
+                                        </button>
+                                      )}
                                     </div>
-                                  )
+                                  </td>
+                                </tr>
+                                {isEditing && (
+                                  <tr>
+                                    <td colSpan={5}>
+                                      <div className="ct-inline-panel">
+                                        <div className="ct-form-grid">
+                                          <label className="ct-field">
+                                            <span>Triage Decision</span>
+                                            <select
+                                              value={triageDecision}
+                                              onChange={(e) =>
+                                                setTriageDecision(
+                                                  e.target.value as TriageDecisionKind
+                                                )
+                                              }
+                                            >
+                                              {(
+                                                Object.keys(TRIAGE_LABELS) as TriageDecisionKind[]
+                                              ).map((kind) => (
+                                                <option key={kind} value={kind}>
+                                                  {TRIAGE_LABELS[kind]}
+                                                </option>
+                                              ))}
+                                            </select>
+                                          </label>
+
+                                          {triageDecision === 'accept_risk' && (
+                                            <label className="ct-field">
+                                              <span>Expiry Date (required)</span>
+                                              <input
+                                                type="date"
+                                                value={triageExpiresAt}
+                                                onChange={(e) =>
+                                                  setTriageExpiresAt(e.target.value)
+                                                }
+                                              />
+                                            </label>
+                                          )}
+
+                                          {(triageDecision === 'assign_owner' ||
+                                            triageDecision === 'accept_risk') && (
+                                            <label className="ct-field">
+                                              <span>
+                                                Owner{' '}
+                                                {triageDecision === 'assign_owner'
+                                                  ? '(required)'
+                                                  : '(optional)'}
+                                              </span>
+                                              <input
+                                                type="text"
+                                                value={triageOwner}
+                                                onChange={(e) => setTriageOwner(e.target.value)}
+                                                placeholder="Owner name or account"
+                                              />
+                                            </label>
+                                          )}
+
+                                          <label className="ct-field ct-field-full">
+                                            <span>
+                                              Reason / Justification{' '}
+                                              {triageDecision === 'accept_risk' ||
+                                              triageDecision === 'false_positive'
+                                                ? '(required)'
+                                                : '(optional)'}
+                                            </span>
+                                            <input
+                                              type="text"
+                                              value={triageReason}
+                                              onChange={(e) => setTriageReason(e.target.value)}
+                                              placeholder="Explain why this triage decision applies..."
+                                            />
+                                          </label>
+                                        </div>
+
+                                        <div className="ct-btn-row ct-mt-8">
+                                          <button
+                                            type="button"
+                                            className="ct-btn ct-btn-primary ct-btn-xs"
+                                            disabled={triageBusy}
+                                            onClick={() => void handleSaveTriage(true)}
+                                          >
+                                            {triageBusy ? 'Saving...' : 'Save & Recheck Now'}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="ct-btn ct-btn-secondary ct-btn-xs"
+                                            disabled={triageBusy}
+                                            onClick={() => void handleSaveTriage(false)}
+                                          >
+                                            Save Only
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="ct-btn-link"
+                                            onClick={() => setTriageTargetKey(null)}
+                                          >
+                                            Cancel
+                                          </button>
+                                        </div>
+                                      </div>
+                                    </td>
+                                  </tr>
                                 )}
-                              </td>
-                            </tr>
-                          ))}
+                              </React.Fragment>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
                   )}
                 </div>
               )}
+
+              {/* Control Exceptions Panel (WP08 F13) */}
+              <div className="ct-card">
+                <div className="ct-card-head">
+                  <div>
+                    <h3>Exceptions ({controlDetail.exceptions?.length ?? 0})</h3>
+                    {controlDetail.control.exceptionPolicy && (
+                      <p className="ct-small ct-muted">
+                        Policy:{' '}
+                        {controlDetail.control.exceptionPolicy.allowExceptions
+                          ? `Allowed (max ${controlDetail.control.exceptionPolicy.maxDurationDays}d, ${
+                              controlDetail.control.exceptionPolicy.requireDistinctApprover
+                                ? 'distinct approver required'
+                                : 'single approver'
+                            })`
+                          : 'Exceptions disabled'}
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-secondary"
+                    disabled={controlDetail.control.exceptionPolicy?.allowExceptions === false}
+                    onClick={() =>
+                      showExceptionForm
+                        ? setShowExceptionForm(false)
+                        : openExceptionFormPrefilled()
+                    }
+                  >
+                    {showExceptionForm ? 'Hide Form' : '+ Request Exception'}
+                  </button>
+                </div>
+
+                {showExceptionForm && (
+                  <form
+                    className="ct-inline-panel ct-mt-8"
+                    onSubmit={(e) => void handleCreateException(e)}
+                  >
+                    <div className="ct-form-grid">
+                      <label className="ct-field">
+                        <span>Scoped Record IDs (comma-separated)</span>
+                        <input
+                          type="text"
+                          value={exRecordIds}
+                          onChange={(e) => setExRecordIds(e.target.value)}
+                          placeholder="e.g. KAN-2, KAN-5"
+                        />
+                      </label>
+
+                      <label className="ct-field">
+                        <span>Repository Scope (optional)</span>
+                        <input
+                          type="text"
+                          value={exRepository}
+                          onChange={(e) => setExRepository(e.target.value)}
+                          placeholder="e.g. identity-service"
+                        />
+                      </label>
+
+                      <label className="ct-field">
+                        <span>Exception Owner</span>
+                        <input
+                          type="text"
+                          required
+                          value={exOwner}
+                          onChange={(e) => setExOwner(e.target.value)}
+                          placeholder="Engineering Lead"
+                        />
+                      </label>
+
+                      <label className="ct-field">
+                        <span>Expiry Date</span>
+                        <input
+                          type="date"
+                          required
+                          value={exExpiresAt}
+                          onChange={(e) => setExExpiresAt(e.target.value)}
+                        />
+                      </label>
+
+                      <label className="ct-field ct-field-full">
+                        <span>Reason / Business Justification</span>
+                        <input
+                          type="text"
+                          required
+                          value={exReason}
+                          onChange={(e) => setExReason(e.target.value)}
+                          placeholder="Explain why a temporary exception is needed..."
+                        />
+                      </label>
+
+                      <label className="ct-field ct-field-full">
+                        <span>Compensating Control (optional)</span>
+                        <input
+                          type="text"
+                          value={exCompensating}
+                          onChange={(e) => setExCompensating(e.target.value)}
+                          placeholder="e.g. Daily manual SecOps review until staffing handoff completes"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="ct-btn-row ct-mt-12">
+                      <button
+                        type="submit"
+                        className="ct-btn ct-btn-primary ct-btn-xs"
+                        disabled={exBusyId === 'create'}
+                      >
+                        {exBusyId === 'create' ? 'Submitting...' : 'Submit Exception Request'}
+                      </button>
+                      <button
+                        type="button"
+                        className="ct-btn-link"
+                        onClick={() => setShowExceptionForm(false)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {(controlDetail.exceptions?.length ?? 0) === 0 ? (
+                  <p className="ct-muted ct-small ct-mt-8">
+                    No exceptions recorded for this control.
+                  </p>
+                ) : (
+                  <div className="ct-table-wrap ct-mt-8">
+                    <table className="ct-table">
+                      <thead>
+                        <tr>
+                          <th>Exception</th>
+                          <th>Scope</th>
+                          <th>Owner / Approver</th>
+                          <th>Expires</th>
+                          <th>Status</th>
+                          <th>Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {controlDetail.exceptions.map((ex) => {
+                          const isBusy = exBusyId === ex.id;
+                          return (
+                            <tr key={ex.id}>
+                              <td>
+                                <div className="ct-bold">{ex.id}</div>
+                                <div className="ct-small ct-muted">{ex.reason}</div>
+                                {ex.compensatingControl && (
+                                  <div className="ct-small ct-muted">
+                                    Compensating: {ex.compensatingControl}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="ct-small">
+                                {ex.scope.recordIds?.length
+                                  ? `Records: ${ex.scope.recordIds.join(', ')}`
+                                  : ''}
+                                {ex.scope.repository ? ` Repo: ${ex.scope.repository}` : ''}
+                              </td>
+                              <td className="ct-small">
+                                <div>Owner: {ex.owner ?? '—'}</div>
+                                <div className="ct-muted">
+                                  Req: {ex.requester ?? '—'} · Appr: {ex.approver ?? 'Pending'}
+                                </div>
+                              </td>
+                              <td className="ct-small">{ex.expiresAt}</td>
+                              <td>
+                                <span className={`ct-pill ct-exc-${ex.status}`}>
+                                  {EXCEPTION_STATUS_LABELS[ex.status]}
+                                </span>
+                              </td>
+                              <td>
+                                <div className="ct-btn-row">
+                                  {ex.status === 'requested' && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="ct-btn ct-btn-primary ct-btn-xs"
+                                        disabled={isBusy}
+                                        onClick={() =>
+                                          void handleExceptionAction('approve', ex.id)
+                                        }
+                                      >
+                                        Approve
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="ct-btn ct-btn-secondary ct-btn-xs"
+                                        disabled={isBusy}
+                                        onClick={() =>
+                                          void handleExceptionAction('reject', ex.id)
+                                        }
+                                      >
+                                        Reject
+                                      </button>
+                                    </>
+                                  )}
+                                  {(ex.status === 'active' ||
+                                    ex.status === 'expiring_soon' ||
+                                    ex.status === 'approved') && (
+                                    <button
+                                      type="button"
+                                      className="ct-btn ct-btn-secondary ct-btn-xs"
+                                      disabled={isBusy}
+                                      onClick={() => void handleExceptionAction('close', ex.id)}
+                                    >
+                                      Close
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
 
               {/* Evaluated Evidence Records */}
               <div className="ct-card">
@@ -2139,6 +3189,7 @@ const APP_STYLES = `
   .ct-btn-secondary { background: #EBECF0; color: #172B4D; }
   .ct-btn-secondary:hover:not(:disabled) { background: #DCDFE4; }
   .ct-btn-danger { background: #CA3521; color: #FFFFFF; }
+  .ct-btn-xs { padding: 5px 10px; font-size: 12px; }
   .ct-btn-link {
     background: none;
     border: none;
@@ -2149,6 +3200,28 @@ const APP_STYLES = `
     cursor: pointer;
     text-decoration: underline;
   }
+
+  .ct-inline-panel {
+    background: #F7F8F9;
+    border: 1px solid #C1C7D0;
+    border-radius: 6px;
+    padding: 12px 14px;
+  }
+  .ct-plan-box {
+    border: 1px solid #85B8FF;
+    background: #FCFDFF;
+  }
+  .ct-plan-action {
+    padding: 10px 12px;
+    border: 1px solid #DFE1E6;
+    border-radius: 6px;
+    background: #FFFFFF;
+  }
+  .ct-exc-active, .ct-exc-approved { background: #DCFFF1; color: #216E4E; }
+  .ct-exc-requested { background: #E9F2FF; color: #0055CC; }
+  .ct-exc-expiring_soon { background: #FFF7D6; color: #7F5F01; }
+  .ct-exc-expired, .ct-exc-rejected { background: #FFECEB; color: #AE2E24; }
+  .ct-exc-closed { background: #F1F2F4; color: #44546F; }
 
   .ct-form-grid {
     display: grid;
