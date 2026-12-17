@@ -57,6 +57,7 @@ export const DEFAULT_JIRA_EVIDENCE_FIELDS: readonly string[] = [
   'duedate',
   'created',
   'resolutiondate',
+  'statuscategorychangedate',
   'updated',
   'issuelinks',
 ] as const;
@@ -341,10 +342,17 @@ export function normalizeJiraIssue(
     typeof rawFields.created === 'string' && rawFields.created.trim()
       ? rawFields.created.trim()
       : undefined;
+  // Team-managed Jira Cloud projects often leave `resolutiondate` null when moving
+  // an issue to Done, but always record the exact `statuscategorychangedate`.
   const resolvedAt =
-    typeof rawFields.resolutiondate === 'string' && rawFields.resolutiondate.trim()
+    (typeof rawFields.resolutiondate === 'string' && rawFields.resolutiondate.trim()
       ? rawFields.resolutiondate.trim()
-      : undefined;
+      : undefined) ??
+    (statusCategory === 'done' &&
+    typeof rawFields.statuscategorychangedate === 'string' &&
+    rawFields.statuscategorychangedate.trim()
+      ? rawFields.statuscategorychangedate.trim()
+      : undefined);
   const updatedAt =
     typeof rawFields.updated === 'string' && rawFields.updated.trim()
       ? rawFields.updated.trim()

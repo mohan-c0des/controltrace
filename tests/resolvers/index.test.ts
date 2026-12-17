@@ -845,7 +845,10 @@ test('resolvers enforce cloudId tenant isolation, redact secrets on error, degra
   assert.ok(registeredKeys.includes('deleteLedger'));
   assert.ok(registeredKeys.includes('discoverConfluenceMetadata'));
   assert.ok(registeredKeys.includes('publishConfluenceEvidence'));
-  assert.equal(registeredKeys.length, 33);
+  assert.ok(registeredKeys.includes('getSamplePackHealth'));
+  assert.ok(registeredKeys.includes('installSamplePack'));
+  assert.ok(registeredKeys.includes('resetSamplePack'));
+  assert.equal(registeredKeys.length, 36);
 });
 
 // ============================================================================
@@ -1353,5 +1356,296 @@ test('WP10 resolvers discover Confluence metadata, evaluate C3 live, publish/upd
   if (detail.ok) {
     assert.equal(detail.data.evidencePageLink?.pageId, '9101');
     assert.equal(detail.data.evidencePageLink?.versionNumber, 2);
+  }
+});
+
+// ============================================================================
+// 9. WP11 Declarative Sample Pack Resolvers (Install, Health Check & Reset)
+// ============================================================================
+
+test('WP11 resolvers install, verify golden expectations, health-check, and cleanly reset the Sample Pack', async () => {
+  const kvStore = new InMemoryKvStore();
+  let tick = Date.parse('2026-12-18T10:00:00.000Z');
+  const clock = () => {
+    tick += 1000;
+    return new Date(tick).toISOString();
+  };
+
+  const jiraIssues = new Map<string, RawJiraIssueDto>();
+  let nextJiraNum = 1;
+  const confPages = new Map<string, ConfluencePageDto>();
+  const confLabels = new Map<string, string[]>();
+  let nextConfId = 7101;
+
+  const matchesJql = (issue: RawJiraIssueDto, jql: string): boolean => {
+    const labels = ((issue.fields.labels as string[]) ?? []).map((l) => l.toLowerCase());
+    const keyInMatch = jql.match(/key\s+in\s*\(([^)]+)\)/i);
+    if (keyInMatch) {
+      const keys = Array.from((keyInMatch[1] ?? '').matchAll(/"([A-Z][A-Z0-9_]+-\d+)"/g)).map(
+        (m) => (m[1] ?? '').toUpperCase()
+      );
+      return keys.includes(issue.key.toUpperCase());
+    }
+    for (const m of jql.matchAll(/labels\s*=\s*"([^"]+)"/gi)) {
+      if (!labels.includes((m[1] ?? '').toLowerCase())) return false;
+    }
+    for (const m of jql.matchAll(/labels\s*!=\s*"([^"]+)"/gi)) {
+      if (labels.includes((m[1] ?? '').toLowerCase())) return false;
+    }
+    return true;
+  };
+
+  const jiraTransport: JiraTransport = {
+    async request(req: JiraTransportRequest): Promise<JiraTransportResponse> {
+      if (req.method === 'GET' && req.path === '/rest/api/3/myself') {
+        return jsonResponse(200, { accountId: 'acc-mohan', displayName: 'Mohan Krishna' });
+      }
+      if (req.method === 'GET' && req.path.startsWith('/rest/api/3/mypermissions')) {
+        return jsonResponse(200, {
+          permissions: {
+            BROWSE_PROJECTS: { id: '1', key: 'BROWSE_PROJECTS', name: 'Browse', havePermission: true },
+            CREATE_ISSUES: { id: '2', key: 'CREATE_ISSUES', name: 'Create', havePermission: true },
+            LINK_ISSUES: { id: '3', key: 'LINK_ISSUES', name: 'Link', havePermission: true },
+            EDIT_ISSUES: { id: '4', key: 'EDIT_ISSUES', name: 'Edit', havePermission: true },
+          },
+        });
+      }
+      if (req.method === 'GET' && req.path.includes('/createmeta/KAN/issuetypes/')) {
+        return jsonResponse(200, {
+          fields: [
+            { fieldId: 'summary', name: 'Summary', required: true },
+            { fieldId: 'description', name: 'Description', required: false },
+            { fieldId: 'labels', name: 'Labels', required: false },
+            { fieldId: 'assignee', name: 'Assignee', required: false },
+            { fieldId: 'duedate', name: 'Due date', required: false },
+            {
+              fieldId: 'priority',
+              name: 'Priority',
+              required: false,
+              allowedValues: [{ name: 'Critical' }, { name: 'High' }, { name: 'Medium' }],
+            },
+          ],
+        });
+      }
+      if (req.method === 'GET' && req.path.includes('/createmeta/KAN/issuetypes')) {
+        return jsonResponse(200, {
+          issueTypes: [{ id: '10003', name: 'Task', subtask: false }],
+        });
+      }
+      if (req.method === 'GET' && req.path === '/rest/api/3/issueLinkType') {
+        return jsonResponse(200, {
+          issueLinkTypes: [{ id: '1', name: 'Relates', inward: 'relates to', outward: 'relates to' }],
+        });
+      }
+      if (req.method === 'POST' && req.path === '/rest/api/3/search/jql') {
+        const body = (req.body ?? {}) as { jql?: string };
+        const matched = Array.from(jiraIssues.values()).filter((i) =>
+          matchesJql(i, body.jql ?? '')
+        );
+        return jsonResponse(200, { issues: matched, isLast: true });
+      }
+      if (req.method === 'POST' && req.path === '/rest/api/3/issue') {
+        const body = (req.body ?? {}) as { fields: Record<string, unknown> };
+        const key = `KAN-${nextJiraNum++}`;
+        const nowIso = clock();
+        const rawAssignee = body.fields.assignee as { accountId?: string } | undefined;
+        const rawPriority = body.fields.priority as { name?: string } | undefined;
+        const dto: RawJiraIssueDto = {
+          id: String(70000 + nextJiraNum),
+          key,
+          self: `${SITE_URL}/rest/api/3/issue/${key}`,
+          fields: {
+            project: { id: '10000', key: 'KAN', name: 'Kanban' },
+            issuetype: { id: '10003', name: 'Task', subtask: false },
+            summary: body.fields.summary ?? '',
+            status: { id: '1', name: 'To Do', statusCategory: { key: 'new' } },
+            priority: rawPriority?.name ? { name: rawPriority.name } : null,
+            labels: Array.isArray(body.fields.labels) ? [...body.fields.labels] : [],
+            components: [],
+            assignee: rawAssignee?.accountId
+              ? { accountId: rawAssignee.accountId, displayName: 'Mohan Krishna' }
+              : null,
+            reporter: { accountId: 'acc-mohan', displayName: 'Mohan Krishna' },
+            duedate: (body.fields.duedate as string | undefined) ?? null,
+            created: nowIso,
+            resolutiondate: null,
+            updated: nowIso,
+            issuelinks: [],
+          },
+        };
+        jiraIssues.set(key, dto);
+        return jsonResponse(201, { id: dto.id, key, self: dto.self });
+      }
+      const transMatch = req.path.match(/^\/rest\/api\/3\/issue\/([^/?]+)\/transitions/);
+      if (transMatch) {
+        const key = decodeURIComponent(transMatch[1] ?? '').toUpperCase();
+        const issue = jiraIssues.get(key);
+        if (!issue) return jsonResponse(404, { message: 'Not found' });
+        if (req.method === 'GET') {
+          return jsonResponse(200, {
+            transitions: [{ id: '31', name: 'Done', to: { statusCategory: { key: 'done' } } }],
+          });
+        }
+        issue.fields.status = { id: '10001', name: 'Done', statusCategory: { key: 'done' } };
+        issue.fields.resolutiondate = clock();
+        return jsonResponse(204, '');
+      }
+      if (req.method === 'POST' && req.path === '/rest/api/3/issueLink') {
+        const body = (req.body ?? {}) as {
+          type: { name: string };
+          inwardIssue: { key: string };
+          outwardIssue: { key: string };
+        };
+        const inward = jiraIssues.get(body.inwardIssue.key);
+        const outward = jiraIssues.get(body.outwardIssue.key);
+        if (inward && outward) {
+          const inLinks = (inward.fields.issuelinks as unknown[]) ?? [];
+          inLinks.push({
+            type: { name: body.type.name },
+            outwardIssue: { key: outward.key, fields: { issuetype: outward.fields.issuetype } },
+          });
+          inward.fields.issuelinks = inLinks;
+        }
+        return jsonResponse(201, {});
+      }
+      const issueMatch = req.path.match(/^\/rest\/api\/3\/issue\/([^/?]+)/);
+      if (issueMatch) {
+        const key = decodeURIComponent(issueMatch[1] ?? '').toUpperCase();
+        const found = jiraIssues.get(key);
+        if (!found) return jsonResponse(404, { message: 'Not found' });
+        if (req.method === 'GET') return jsonResponse(200, found);
+        if (req.method === 'DELETE') {
+          jiraIssues.delete(key);
+          return jsonResponse(204, '');
+        }
+      }
+      return jsonResponse(404, { message: `Unhandled Jira ${req.method} ${req.path}` });
+    },
+  };
+
+  const confTransport: ConfluenceTransport = {
+    async request(req: ConfluenceTransportRequest): Promise<ConfluenceTransportResponse> {
+      if (req.method === 'GET' && req.path.startsWith('/wiki/api/v2/spaces?')) {
+        return jsonResponse(200, {
+          results: [{ id: '65827', key: 'SD', name: 'Security Docs', status: 'current' }],
+          _links: { base: `${SITE_URL}/wiki` },
+        });
+      }
+      if (req.method === 'GET' && req.path.startsWith('/wiki/api/v2/spaces/65827/pages?')) {
+        return jsonResponse(200, {
+          results: Array.from(confPages.values()),
+          _links: { base: `${SITE_URL}/wiki` },
+        });
+      }
+      const getLbl = req.path.match(/^\/wiki\/api\/v2\/pages\/(\d+)\/labels/);
+      if (req.method === 'GET' && getLbl) {
+        return jsonResponse(200, {
+          results: (confLabels.get(getLbl[1] ?? '') ?? []).map((name) => ({ name })),
+        });
+      }
+      const postLbl = req.path.match(/^\/wiki\/rest\/api\/content\/(\d+)\/label/);
+      if (req.method === 'POST' && postLbl) {
+        const id = postLbl[1] ?? '';
+        const entries = (req.body as { name: string }[]) ?? [];
+        confLabels.set(
+          id,
+          Array.from(new Set([...(confLabels.get(id) ?? []), ...entries.map((e) => e.name)]))
+        );
+        return jsonResponse(200, { results: entries });
+      }
+      if (req.method === 'POST' && req.path === '/wiki/api/v2/pages') {
+        const body = req.body as { spaceId: string; title: string; body: { value: string } };
+        const id = String(nextConfId++);
+        const dto: ConfluencePageDto = {
+          id,
+          spaceId: body.spaceId,
+          title: body.title,
+          status: 'current',
+          version: { number: 1, createdAt: clock() },
+          body: { storage: { representation: 'storage', value: body.body.value } },
+          _links: { webui: `/spaces/SD/pages/${id}` },
+        };
+        confPages.set(id, dto);
+        confLabels.set(id, []);
+        return jsonResponse(200, dto);
+      }
+      const pageMatch = req.path.match(/^\/wiki\/api\/v2\/pages\/(\d+)/);
+      if (pageMatch) {
+        const id = pageMatch[1] ?? '';
+        if (req.method === 'GET') {
+          const found = confPages.get(id);
+          return found ? jsonResponse(200, found) : jsonResponse(404, { message: 'Not found' });
+        }
+        if (req.method === 'DELETE') {
+          confPages.delete(id);
+          confLabels.delete(id);
+          return jsonResponse(204, '');
+        }
+      }
+      return jsonResponse(404, { message: `Unhandled Confluence ${req.method} ${req.path}` });
+    },
+  };
+
+  const resolvers = createControlTraceResolvers(
+    (context: ForgeResolverContext): ResolverDeps => ({
+      siteId: context.cloudId!,
+      actorAccountId: context.accountId ?? 'acc-mohan',
+      siteBaseUrl: SITE_URL,
+      repos: createRepositories(kvStore, context.cloudId!),
+      jiraClient: new JiraClient({
+        transport: jiraTransport,
+        siteBaseUrl: SITE_URL,
+        maxRetries: 0,
+        sleep: async () => {},
+      }),
+      confluenceClient: new ConfluenceClient({
+        transport: confTransport,
+        siteBaseUrl: SITE_URL,
+        maxRetries: 0,
+        sleep: async () => {},
+      }),
+      now: clock,
+    })
+  );
+
+  const ctx = makeContext(SITE_A, 'acc-mohan');
+
+  // 1. Not installed yet
+  const beforeHealth = await resolvers.getSamplePackHealth({ context: ctx });
+  assert.equal(beforeHealth.ok, true);
+  if (beforeHealth.ok) assert.equal(beforeHealth.data.installed, false);
+
+  // 2. Install Sample Pack -> verified golden across all 4 controls
+  const installed = await resolvers.installSamplePack({
+    context: ctx,
+    payload: { projectKey: 'KAN', confluenceSpaceKey: 'SD' },
+  });
+  assert.equal(installed.ok, true);
+  if (!installed.ok) return;
+  assert.equal(installed.data.overallStatus, 'completed');
+  assert.equal(installed.data.verified, true);
+  assert.equal(installed.data.manifest.controlIds.length, 4);
+
+  // 3. Health check reports healthy & controls appear in listControls
+  const afterHealth = await resolvers.getSamplePackHealth({ context: ctx });
+  assert.equal(afterHealth.ok, true);
+  if (afterHealth.ok) {
+    assert.equal(afterHealth.data.installed, true);
+    assert.equal(afterHealth.data.healthy, true);
+  }
+  const controlsList = await resolvers.listControls({ context: ctx });
+  assert.equal(controlsList.ok, true);
+  if (controlsList.ok) assert.equal(controlsList.data.length, 4);
+
+  // 4. Reset removes all pack objects cleanly
+  const reset = await resolvers.resetSamplePack({ context: ctx });
+  assert.equal(reset.ok, true);
+  if (reset.ok) {
+    assert.equal(reset.data.hadManifest, true);
+    assert.equal(reset.data.controlsDeleted.length, 4);
+    assert.equal(reset.data.confluenceDeleted.length, 3);
+    assert.equal(reset.data.ledgerRecordsDeleted, 8);
+    assert.equal(jiraIssues.size, 0);
+    assert.equal(confPages.size, 0);
   }
 });

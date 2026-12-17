@@ -123,8 +123,15 @@ export function normalizeConfluencePage(
     )
   );
 
-  const ownerTag = labels.find((l) => l.toLowerCase().startsWith('owner:'));
-  const ownerLabel = ownerTag ? ownerTag.slice('owner:'.length).trim() || undefined : undefined;
+  // Confluence Cloud labels forbid colons, so support both `owner-<team>` (Cloud native)
+  // and `owner:<team>` (legacy/imported).
+  const ownerTag = labels.find((l) => {
+    const lower = l.toLowerCase();
+    return lower.startsWith('owner-') || lower.startsWith('owner:');
+  });
+  const ownerLabel = ownerTag
+    ? ownerTag.slice(6).trim() || undefined
+    : undefined;
   const ownerAccountId =
     (typeof raw.ownerId === 'string' && raw.ownerId.trim()) ||
     (typeof raw.version?.authorId === 'string' && raw.version.authorId.trim()) ||

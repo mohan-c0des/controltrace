@@ -95,6 +95,12 @@ import {
   type LedgerSummary,
 } from '../services/ledger';
 import {
+  PackInstallerService,
+  type PackHealthReport,
+  type PackInstallResult,
+  type PackResetResult,
+} from '../services/pack';
+import {
   createToolHandlers,
   type StoredDraftPlan,
   type ToolDataProvider,
@@ -490,6 +496,11 @@ const PublishConfluenceEvidenceInputSchema = z.object({
   note: z.string().trim().max(500).optional(),
 });
 
+const InstallSamplePackInputSchema = z.object({
+  projectKey: ProjectKeySchema,
+  confluenceSpaceKey: z.string().trim().min(1).max(255).optional(),
+});
+
 // ============================================================================
 // 3. View-Model Output Types
 // ============================================================================
@@ -755,6 +766,22 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
     const core = createCoreServices(deps.repos, deps.now);
     const ledger = new LedgerService(deps.repos, core.audit, deps.now);
     return { core, ledger };
+  }
+
+  function buildPackInstaller(deps: ResolverDeps) {
+    const core = createCoreServices(deps.repos, deps.now);
+    const ledger = new LedgerService(deps.repos, core.audit, deps.now);
+    const pack = new PackInstallerService({
+      repos: deps.repos,
+      audit: core.audit,
+      controls: core.controls,
+      ledger,
+      jiraClient: deps.jiraClient,
+      confluenceClient: deps.confluenceClient,
+      siteBaseUrl: deps.siteBaseUrl,
+      now: deps.now,
+    });
+    return { core, ledger, pack };
   }
 
   async function resolveActorDisplayName(deps: ResolverDeps): Promise<string> {
@@ -1591,6 +1618,48 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
           actor,
           note: parsed.note,
         });
+      }),
+
+    /**
+     * Inspect Sample Pack installation status and verify manifest objects exist (F12).
+     */
+    getSamplePackHealth: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<PackHealthReport>> =>
+      withContext(req, async (deps) => {
+        const { pack } = buildPackInstaller(deps);
+        return pack.getHealth();
+      }),
+
+    /**
+     * Idempotently install or repair the declarative Identity & Security Sample
+     * Pack v1 using only public Jira, Confluence, Ledger, and Control services (F12).
+     */
+    installSamplePack: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<PackInstallResult>> =>
+      withContext(req, async (deps) => {
+        const parsed = InstallSamplePackInputSchema.parse(req?.payload ?? {});
+        const { pack } = buildPackInstaller(deps);
+        const actorDisplayName = await resolveActorDisplayName(deps);
+        return pack.install({
+          projectKey: parsed.projectKey,
+          confluenceSpaceKey: parsed.confluenceSpaceKey,
+          actorAccountId: deps.actorAccountId,
+          actorDisplayName,
+        });
+      }),
+
+    /**
+     * Cleanly reset ONLY the objects recorded in the Sample Pack manifest,
+     * leaving all user-owned Jira, Confluence, Ledger, and Control data untouched (F12).
+     */
+    resetSamplePack: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<PackResetResult>> =>
+      withContext(req, async (deps) => {
+        const { pack } = buildPackInstaller(deps);
+        return pack.reset(deps.actorAccountId);
       }),
   };
 

@@ -326,13 +326,19 @@ export function readEvidenceField(evidence: Evidence, field: string): unknown {
     const lower = trimmed.toLowerCase();
     if (lower === 'ownerlabel') {
       if (evidence.ownerLabel) return evidence.ownerLabel;
-      const found = evidence.labels.find((l) => l.toLowerCase().startsWith('owner:'));
-      return found ? found.slice('owner:'.length).trim() : undefined;
+      const found = evidence.labels.find((l) => {
+        const lbl = l.toLowerCase();
+        return lbl.startsWith('owner-') || lbl.startsWith('owner:');
+      });
+      return found ? found.slice(6).trim() || undefined : undefined;
     }
     if (lower === 'owner') {
       if (evidence.ownerLabel) return evidence.ownerLabel;
-      const found = evidence.labels.find((l) => l.toLowerCase().startsWith('owner:'));
-      return found ? found.slice('owner:'.length).trim() : evidence.ownerAccountId;
+      const found = evidence.labels.find((l) => {
+        const lbl = l.toLowerCase();
+        return lbl.startsWith('owner-') || lbl.startsWith('owner:');
+      });
+      return found ? found.slice(6).trim() || undefined : evidence.ownerAccountId;
     }
     if (lower === 'lastupdatedat' || lower === 'updatedat') return evidence.lastUpdatedAt;
     if (trimmed in evidence) {

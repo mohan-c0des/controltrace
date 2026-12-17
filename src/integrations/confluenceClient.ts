@@ -28,7 +28,7 @@ import {
 
 const SPACE_KEY_RE = /^~?[a-zA-Z0-9_-]{1,255}$/;
 const NUMERIC_ID_RE = /^\d+$/;
-const LABEL_NAME_RE = /^[a-zA-Z0-9._:-]{1,120}$/;
+const LABEL_NAME_RE = /^[a-z0-9_-]{1,120}$/;
 
 export function assertValidSpaceKey(spaceKey: string): string {
   const trimmed = spaceKey.trim();
@@ -497,6 +497,8 @@ export class ConfluenceClient {
 
   /**
    * Attach labels to a Confluence page (used for evidence pages and pack seeding).
+   * Normalizes colons/dots to hyphens because Confluence Cloud labels only accept
+   * lowercase alphanumeric characters, hyphens (-), and underscores (_).
    */
   public async addPageLabels(
     pageId: string,
@@ -506,7 +508,13 @@ export class ConfluenceClient {
     const cleaned = Array.from(
       new Set(
         labels
-          .map((l) => l.trim().toLowerCase())
+          .map((l) =>
+            l
+              .trim()
+              .toLowerCase()
+              .replace(/[:.\s]+/g, '-')
+              .replace(/[^a-z0-9_-]/g, '')
+          )
           .filter((l) => LABEL_NAME_RE.test(l))
       )
     );

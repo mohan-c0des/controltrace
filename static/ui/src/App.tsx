@@ -508,7 +508,78 @@ interface JobStatusData {
   diff?: EvaluationDiff | null;
 }
 
-type ActiveTab = 'overview' | 'detail' | 'create' | 'ledger' | 'audit';
+interface PackManifestRecord {
+  packId: string;
+  packVersion: string;
+  projectKey: string;
+  confluenceSpaceId?: string;
+  confluenceSpaceKey?: string;
+  jiraIssueKeys: string[];
+  confluencePageIds: string[];
+  ledgerIds: string[];
+  controlIds: string[];
+  exceptionIds: string[];
+  installedAt: string;
+  installedBy: string;
+  verified: boolean;
+  verificationNotes?: string[];
+}
+
+interface PackStepOutcome {
+  id: string;
+  label: string;
+  status: 'done' | 'reused' | 'skipped' | 'failed';
+  detail: string;
+}
+
+interface PackVerificationItem {
+  controlId: string;
+  controlName: string;
+  matched: boolean;
+  expectedSummary: string;
+  actualSummary: string;
+  mismatchReasons: string[];
+}
+
+interface PackInstallResult {
+  packId: string;
+  packVersion: string;
+  projectKey: string;
+  confluenceSpaceKey?: string;
+  overallStatus: 'completed' | 'partial_failure';
+  verified: boolean;
+  usesLabelCriticalityFallback: boolean;
+  dueDateAvailableOnCreateScreen: boolean;
+  steps: PackStepOutcome[];
+  verifications: PackVerificationItem[];
+  manifest: PackManifestRecord;
+}
+
+interface PackResetResult {
+  packId: string;
+  hadManifest: boolean;
+  jiraDeleted: string[];
+  jiraRetiredFallback: string[];
+  jiraFailed: { key: string; error: string }[];
+  confluenceDeleted: string[];
+  confluenceFailed: { pageId: string; error: string }[];
+  ledgerRecordsDeleted: number;
+  controlsDeleted: string[];
+  exceptionsDeleted: string[];
+}
+
+interface PackHealthReport {
+  installed: boolean;
+  healthy: boolean;
+  manifest: PackManifestRecord | null;
+  missingJiraKeys: string[];
+  missingConfluencePageIds: string[];
+  missingControlIds: string[];
+  ledgerRecordCount: number;
+  notes: string[];
+}
+
+type ActiveTab = 'setup' | 'overview' | 'detail' | 'create' | 'ledger' | 'audit';
 type BuilderMode = 'jira' | 'change' | 'confluence';
 type ApprovalFormMode = 'omit' | 'none' | 'approved';
 type CheckFormMode = 'omit' | 'pass' | 'fail' | 'pending';
@@ -882,17 +953,27 @@ export function App(): React.ReactElement {
   const [auditControlFilter, setAuditControlFilter] = useState('');
   const [exportedAuditJson, setExportedAuditJson] = useState<string | null>(null);
 
+  // WP11 Start Screen & Declarative Sample Pack state (F01 & F12)
+  const [packHealth, setPackHealth] = useState<PackHealthReport | null>(null);
+  const [packProjectKey, setPackProjectKey] = useState('');
+  const [packSpaceKey, setPackSpaceKey] = useState('');
+  const [packInstallResult, setPackInstallResult] = useState<PackInstallResult | null>(null);
+  const [packResetResult, setPackResetResult] = useState<PackResetResult | null>(null);
+  const [packBusy, setPackBusy] = useState<'health' | 'install' | 'reset' | null>(null);
+  const [confirmResetPack, setConfirmResetPack] = useState(false);
+
   // --------------------------------------------------------------------------
   // Loaders
   // --------------------------------------------------------------------------
 
-  const loadOverview = useCallback(async () => {
+  const loadOverview = useCallback(async (): Promise<ControlOverviewItem[]> => {
     const res = await callResolver<ControlOverviewItem[]>('listControls');
     if (res.ok) {
       setControls(res.data);
-    } else {
-      setBanner({ tone: 'error', text: `Could not load controls: ${res.error.message}` });
+      return res.data;
     }
+    setBanner({ tone: 'error', text: `Could not load controls: ${res.error.message}` });
+    return [];
   }, []);
 
   const loadControlDetail = useCallback(
@@ -975,6 +1056,21 @@ export function App(): React.ReactElement {
     }
   }, []);
 
+  const loadPackHealth = useCallback(async () => {
+    setPackBusy('health');
+    const res = await callResolver<PackHealthReport>('getSamplePackHealth');
+    setPackBusy(null);
+    if (res.ok) {
+      setPackHealth(res.data);
+      if (res.data.manifest?.projectKey) {
+        setPackProjectKey((prev) => prev || res.data.manifest!.projectKey);
+      }
+      if (res.data.manifest?.confluenceSpaceKey) {
+        setPackSpaceKey((prev) => prev || res.data.manifest!.confluenceSpaceKey!);
+      }
+    }
+  }, []);
+
   const bootstrap = useCallback(async () => {
     setLoadingWorkspace(true);
     const wsRes = await callResolver<WorkspaceContextData>('getWorkspaceContext');
@@ -984,7 +1080,9 @@ export function App(): React.ReactElement {
         wsRes.data.extensionProjectKey || wsRes.data.projects[0]?.key || '';
       const defaultSpace = wsRes.data.confluenceSpaces[0]?.key || '';
       setBuilderProjectKey((prev) => prev || defaultProj);
+      setPackProjectKey((prev) => prev || defaultProj);
       setBuilderConfluenceSpaceKey((prev) => prev || defaultSpace);
+      setPackSpaceKey((prev) => prev || defaultSpace);
       setPublishSpaceKey((prev) => prev || defaultSpace);
       setRepairSpaceKey((prev) => prev || defaultSpace);
       setBuilderOwner((prev) => prev || wsRes.data.actor.displayName);
@@ -997,9 +1095,17 @@ export function App(): React.ReactElement {
         text: `Failed to initialize workspace: ${wsRes.error.message}`,
       });
     }
-    await Promise.all([loadOverview(), loadLedger()]);
+    const [loadedControls] = await Promise.all([
+      loadOverview(),
+      loadLedger(),
+      loadPackHealth(),
+    ]);
+    // F01: Greet fresh installs (0 controls) on the 3-path Start & Setup screen.
+    if (loadedControls.length === 0) {
+      setActiveTab('setup');
+    }
     setLoadingWorkspace(false);
-  }, [loadLedger, loadOverview, loadProjectMetadata]);
+  }, [loadLedger, loadOverview, loadPackHealth, loadProjectMetadata]);
 
   useEffect(() => {
     void bootstrap();
@@ -1434,6 +1540,104 @@ export function App(): React.ReactElement {
       text: `${actionLabel}: "${res.data.link.title}" (v${res.data.link.versionNumber}, space ${res.data.link.spaceKey}).`,
     });
     await loadControlDetail(controlDetail.control.id);
+  };
+
+  // --------------------------------------------------------------------------
+  // WP11 Sample Pack Handlers (Install, Repair & Clean Reset — F12)
+  // --------------------------------------------------------------------------
+
+  const handleInstallSamplePack = async () => {
+    if (!packProjectKey.trim()) {
+      setBanner({
+        tone: 'warning',
+        text: 'Select a target Jira project before loading the Sample Pack.',
+      });
+      return;
+    }
+
+    setPackBusy('install');
+    setPackResetResult(null);
+    setConfirmResetPack(false);
+    setBanner({
+      tone: 'info',
+      text: `Installing Sample Pack into Jira project ${packProjectKey}${
+        packSpaceKey ? ` & Confluence space ${packSpaceKey}` : ''
+      } through public services (creating real issues, links, policies, ledger PRs, and evaluating C1–C4)...`,
+    });
+
+    const payload: Record<string, unknown> = {
+      projectKey: packProjectKey.trim().toUpperCase(),
+    };
+    if (packSpaceKey.trim()) {
+      payload.confluenceSpaceKey = packSpaceKey.trim();
+    }
+
+    const res = await callResolver<PackInstallResult>('installSamplePack', payload);
+    setPackBusy(null);
+
+    if (!res.ok) {
+      setBanner({
+        tone: 'error',
+        text: `Sample Pack install failed: ${res.error.message}`,
+      });
+      return;
+    }
+
+    setPackInstallResult(res.data);
+    await Promise.all([loadOverview(), loadLedger(), loadPackHealth()]);
+
+    if (res.data.verified && res.data.overallStatus === 'completed') {
+      setBanner({
+        tone: 'success',
+        text: `Sample Pack installed and verified (${res.data.manifest.jiraIssueKeys.length} Jira issues, ${res.data.manifest.confluencePageIds.length} Confluence pages, ${res.data.manifest.controlIds.length} controls matched golden expectations).`,
+      });
+    } else {
+      setBanner({
+        tone: 'warning',
+        text: `Sample pack verification failed or completed with warnings. Review the checklist and golden verification details below.`,
+      });
+    }
+  };
+
+  const handleResetSamplePack = async () => {
+    setPackBusy('reset');
+    setBanner({
+      tone: 'info',
+      text: 'Removing only Sample Pack manifest objects (user-owned data will not be touched)...',
+    });
+
+    const res = await callResolver<PackResetResult>('resetSamplePack');
+    setPackBusy(null);
+    setConfirmResetPack(false);
+
+    if (!res.ok) {
+      setBanner({
+        tone: 'error',
+        text: `Sample Pack reset failed: ${res.error.message}`,
+      });
+      return;
+    }
+
+    setPackInstallResult(null);
+    setPackResetResult(res.data);
+    if (selectedControlId && res.data.controlsDeleted.includes(selectedControlId)) {
+      setSelectedControlId(null);
+      setControlDetail(null);
+    }
+
+    await Promise.all([loadOverview(), loadLedger(), loadPackHealth()]);
+
+    const retiredNote =
+      res.data.jiraRetiredFallback.length > 0
+        ? `, ${res.data.jiraRetiredFallback.length} Jira issue(s) retired with ct-pack-retired`
+        : '';
+    setBanner({
+      tone:
+        res.data.jiraFailed.length > 0 || res.data.confluenceFailed.length > 0
+          ? 'warning'
+          : 'success',
+      text: `Sample Pack reset complete: removed ${res.data.jiraDeleted.length} Jira issue(s)${retiredNote}, ${res.data.confluenceDeleted.length} Confluence page(s), ${res.data.ledgerRecordsDeleted} ledger record(s), and ${res.data.controlsDeleted.length} control(s).`,
+    });
   };
 
   // --------------------------------------------------------------------------
@@ -2095,6 +2299,16 @@ export function App(): React.ReactElement {
       <nav className="ct-tabs" aria-label="ControlTrace sections">
         <button
           type="button"
+          className={`ct-tab ${activeTab === 'setup' ? 'ct-tab-active' : ''}`}
+          onClick={() => {
+            setActiveTab('setup');
+            void loadPackHealth();
+          }}
+        >
+          Start &amp; Setup
+        </button>
+        <button
+          type="button"
           className={`ct-tab ${activeTab === 'overview' ? 'ct-tab-active' : ''}`}
           onClick={() => {
             setActiveTab('overview');
@@ -2144,6 +2358,398 @@ export function App(): React.ReactElement {
           Audit Trail
         </button>
       </nav>
+
+      {/* ================================================================== */}
+      {/* TAB 0: START SCREEN & SAMPLE PACK SETUP (WP11 F01 & F12)           */}
+      {/* ================================================================== */}
+      {activeTab === 'setup' && (
+        <section className="ct-section">
+          {/* F01 Three-Path Onboarding Router */}
+          <div className="ct-card">
+            <div className="ct-card-head">
+              <div>
+                <h2>Welcome to ControlTrace</h2>
+                <p className="ct-small ct-muted">
+                  A security control turns a written policy into explicit, testable rules evaluated
+                  deterministically against live Jira, live Confluence, and user-owned evidence.
+                  Choose how you want to start:
+                </p>
+              </div>
+              {controls.length > 0 && (
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary"
+                  onClick={() => setActiveTab('overview')}
+                >
+                  View {controls.length} Active Control{controls.length === 1 ? '' : 's'} →
+                </button>
+              )}
+            </div>
+
+            <div className="ct-path-grid">
+              <div className="ct-path-card">
+                <span className="ct-pill ct-pill-neutral">Fast Path · ~3 mins</span>
+                <h3>1. Load Sample Pack</h3>
+                <p className="ct-small ct-muted">
+                  Install real Jira issues, Confluence policy pages, Evidence Ledger PRs, and
+                  controls C1–C4 through the public services. Idempotent and cleanly resettable.
+                </p>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-primary ct-btn-xs ct-mt-8"
+                  disabled={packBusy !== null || !packProjectKey}
+                  onClick={() => void handleInstallSamplePack()}
+                >
+                  {packBusy === 'install'
+                    ? 'Installing Pack...'
+                    : packHealth?.installed
+                      ? 'Verify / Repair Sample Pack'
+                      : 'Load Sample Pack Below'}
+                </button>
+              </div>
+
+              <div className="ct-path-card">
+                <span className="ct-pill ct-pill-pass">Engine Path · Live Jira</span>
+                <h3>2. Evaluate My Jira Project</h3>
+                <p className="ct-small ct-muted">
+                  Pick any Jira project on this site, preview exact matched issue counts, dry-run
+                  your declarative rules, and run live verification without any sample data.
+                </p>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary ct-btn-xs ct-mt-8"
+                  onClick={() => {
+                    switchBuilderMode('jira');
+                    setActiveTab('create');
+                    if (!metadata && builderProjectKey) {
+                      void loadProjectMetadata(builderProjectKey);
+                    }
+                  }}
+                >
+                  Create Control on My Project →
+                </button>
+              </div>
+
+              <div className="ct-path-card">
+                <span className="ct-pill ct-pill-warn">Cross-System · Evidence Ledger</span>
+                <h3>3. Import Evidence</h3>
+                <p className="ct-small ct-muted">
+                  Paste pull-request or access-review JSON bundles (or enter records manually) to
+                  cross-verify against live Jira tickets with transparent provenance and confidence.
+                </p>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary ct-btn-xs ct-mt-8"
+                  onClick={() => {
+                    setActiveTab('ledger');
+                    void loadLedger();
+                  }}
+                >
+                  Open Evidence Ledger →
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* F12 Declarative Sample Pack Installer, Health Check & Clean Reset */}
+          <div className="ct-card ct-plan-box">
+            <div className="ct-card-head">
+              <div>
+                <div className="ct-control-title-row">
+                  <h2>Identity &amp; Security Sample Pack v1</h2>
+                  {packHealth?.installed ? (
+                    <span
+                      className={`ct-pill ${
+                        packHealth.healthy ? 'ct-pill-pass' : 'ct-pill-warn'
+                      }`}
+                    >
+                      {packHealth.healthy ? 'Installed & Healthy' : 'Installed — Repair Available'}
+                    </span>
+                  ) : (
+                    <span className="ct-pill ct-pill-neutral">Not Installed</span>
+                  )}
+                </div>
+                <p className="ct-small ct-muted ct-mt-4">
+                  Sample data: these records are created by the Sample Pack through public services
+                  (labeled <code>ct-pack-v1</code>). They are evaluated by the exact same engine as
+                  your own data.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="ct-btn ct-btn-secondary ct-btn-xs"
+                disabled={packBusy !== null}
+                onClick={() => void loadPackHealth()}
+              >
+                {packBusy === 'health' ? 'Checking...' : 'Check Pack Health'}
+              </button>
+            </div>
+
+            <div className="ct-form-grid">
+              <label className="ct-field">
+                <span>Target Jira Project (existing project; empty project recommended)</span>
+                <select
+                  value={packProjectKey}
+                  disabled={packBusy !== null}
+                  onChange={(e) => setPackProjectKey(e.target.value)}
+                >
+                  <option value="">Select a Jira project...</option>
+                  {(workspace?.projects ?? []).map((p) => (
+                    <option key={p.key} value={p.key}>
+                      {p.key} — {p.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="ct-field">
+                <span>Target Confluence Space (for C3 policy pages, optional)</span>
+                <select
+                  value={packSpaceKey}
+                  disabled={packBusy !== null || !workspace?.confluenceConnected}
+                  onChange={(e) => setPackSpaceKey(e.target.value)}
+                >
+                  <option value="">
+                    {workspace?.confluenceConnected
+                      ? 'Auto-select first accessible space'
+                      : 'Confluence unavailable (C1, C2 & C4 still install)'}
+                  </option>
+                  {(workspace?.confluenceSpaces ?? []).map((sp) => (
+                    <option key={sp.id} value={sp.key}>
+                      {sp.key} — {sp.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div className="ct-btn-row ct-mt-12">
+              <button
+                type="button"
+                className="ct-btn ct-btn-primary"
+                disabled={packBusy !== null || !packProjectKey}
+                onClick={() => void handleInstallSamplePack()}
+              >
+                {packBusy === 'install'
+                  ? 'Installing & Verifying...'
+                  : packHealth?.installed
+                    ? packHealth.healthy
+                      ? 'Re-Verify Sample Pack (Idempotent)'
+                      : 'Repair Missing Pack Objects'
+                    : 'Load Sample Pack (1-Click)'}
+              </button>
+
+              {packHealth?.installed && !confirmResetPack && (
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary"
+                  disabled={packBusy !== null}
+                  onClick={() => setConfirmResetPack(true)}
+                >
+                  Reset Sample Pack
+                </button>
+              )}
+            </div>
+
+            {/* Confirmed Manifest-Scoped Reset Prompt (Section 14.4 Copy Deck) */}
+            {confirmResetPack && packHealth?.manifest && (
+              <div className="ct-inline-panel ct-mt-12">
+                <div className="ct-bold">Confirm Sample Pack Reset</div>
+                <p className="ct-small ct-muted ct-mt-4">
+                  This removes{' '}
+                  <strong>{packHealth.manifest.jiraIssueKeys.length} Jira issues</strong> and{' '}
+                  <strong>{packHealth.manifest.confluencePageIds.length} Confluence pages</strong>{' '}
+                  created by the Sample Pack (plus {packHealth.manifest.controlIds.length} pack
+                  controls and {packHealth.ledgerRecordCount} pack ledger records). Your own data is
+                  not touched.
+                </p>
+                <div className="ct-btn-row ct-mt-8">
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-danger ct-btn-xs"
+                    disabled={packBusy !== null}
+                    onClick={() => void handleResetSamplePack()}
+                  >
+                    {packBusy === 'reset' ? 'Resetting...' : 'Yes, Remove Pack Objects Only'}
+                  </button>
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-secondary ct-btn-xs"
+                    disabled={packBusy !== null}
+                    onClick={() => setConfirmResetPack(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Manifest & Health Summary */}
+            {packHealth?.installed && packHealth.manifest && (
+              <div className="ct-subbox ct-mt-12">
+                <div className="ct-small">
+                  <strong>Manifest ({packHealth.manifest.packId} v{packHealth.manifest.packVersion}):</strong>{' '}
+                  Project <strong>{packHealth.manifest.projectKey}</strong>
+                  {packHealth.manifest.confluenceSpaceKey
+                    ? ` · Space ${packHealth.manifest.confluenceSpaceKey}`
+                    : ''}{' '}
+                  · {packHealth.manifest.jiraIssueKeys.length} Jira issues ·{' '}
+                  {packHealth.manifest.confluencePageIds.length} Confluence pages ·{' '}
+                  {packHealth.ledgerRecordCount} ledger PRs ·{' '}
+                  {packHealth.manifest.controlIds.length} controls · Installed{' '}
+                  {formatDateTime(packHealth.manifest.installedAt)} by{' '}
+                  {packHealth.manifest.installedBy}
+                </div>
+                {packHealth.notes.length > 0 && (
+                  <ul className="ct-list ct-small ct-muted ct-mt-4">
+                    {packHealth.notes.map((n, i) => (
+                      <li key={i}>{n}</li>
+                    ))}
+                  </ul>
+                )}
+                {packHealth.missingJiraKeys.length > 0 && (
+                  <div className="ct-small ct-text-fail ct-mt-4">
+                    Missing Jira issue(s): {packHealth.missingJiraKeys.join(', ')}
+                  </div>
+                )}
+                {packHealth.missingConfluencePageIds.length > 0 && (
+                  <div className="ct-small ct-text-fail ct-mt-4">
+                    Missing Confluence page(s): {packHealth.missingConfluencePageIds.join(', ')}
+                  </div>
+                )}
+                {packHealth.missingControlIds.length > 0 && (
+                  <div className="ct-small ct-text-fail ct-mt-4">
+                    Missing control(s): {packHealth.missingControlIds.join(', ')}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Install Step Checklist & Golden Verification Report */}
+            {packInstallResult && (
+              <div className="ct-mt-12">
+                <div className="ct-card-head">
+                  <h3>Installation Checklist &amp; Golden Verification</h3>
+                  <span
+                    className={`ct-pill ${
+                      packInstallResult.verified ? 'ct-pill-pass' : 'ct-pill-fail'
+                    }`}
+                  >
+                    {packInstallResult.verified
+                      ? 'Golden Verification Passed'
+                      : 'Sample Pack Verification Failed'}
+                  </span>
+                </div>
+
+                {packInstallResult.usesLabelCriticalityFallback && (
+                  <div className="ct-banner ct-banner-info">
+                    Project {packInstallResult.projectKey} does not expose a &ldquo;Critical&rdquo;
+                    priority on its create screen — C1 automatically adapted to use the{' '}
+                    <code>sev-critical</code> label filter.
+                  </div>
+                )}
+
+                <div className="ct-table-wrap">
+                  <table className="ct-table">
+                    <thead>
+                      <tr>
+                        <th>Step</th>
+                        <th>Status</th>
+                        <th>Details</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {packInstallResult.steps.map((st) => (
+                        <tr key={st.id}>
+                          <td className="ct-bold">{st.label}</td>
+                          <td>
+                            <span
+                              className={`ct-pill ${
+                                st.status === 'done'
+                                  ? 'ct-pill-pass'
+                                  : st.status === 'failed'
+                                    ? 'ct-pill-fail'
+                                    : st.status === 'reused'
+                                      ? 'ct-pill-neutral'
+                                      : 'ct-pill-warn'
+                              }`}
+                            >
+                              {st.status}
+                            </span>
+                          </td>
+                          <td className="ct-small ct-muted">{st.detail}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {packInstallResult.verifications.length > 0 && (
+                  <div className="ct-table-wrap ct-mt-12">
+                    <table className="ct-table">
+                      <thead>
+                        <tr>
+                          <th>Control</th>
+                          <th>Golden Match</th>
+                          <th>Actual Evaluation</th>
+                          <th>Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {packInstallResult.verifications.map((v) => (
+                          <tr key={v.controlId}>
+                            <td className="ct-bold">{v.controlName}</td>
+                            <td>
+                              <span
+                                className={`ct-pill ${
+                                  v.matched ? 'ct-pill-pass' : 'ct-pill-fail'
+                                }`}
+                              >
+                                {v.matched ? 'Verified' : 'Mismatch'}
+                              </span>
+                            </td>
+                            <td className="ct-small">
+                              <div>{v.actualSummary}</div>
+                              {!v.matched && (
+                                <div className="ct-text-fail ct-mt-4">
+                                  Expected: {v.expectedSummary} ({v.mismatchReasons.join(' ')})
+                                </div>
+                              )}
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="ct-btn ct-btn-secondary ct-btn-xs"
+                                onClick={() => void openControl(v.controlId)}
+                              >
+                                Inspect →
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Reset Summary */}
+            {packResetResult && packResetResult.hadManifest && (
+              <div className="ct-subbox ct-mt-12">
+                <strong>Reset Summary:</strong> Deleted {packResetResult.jiraDeleted.length} Jira
+                issue(s)
+                {packResetResult.jiraRetiredFallback.length > 0
+                  ? ` (retired ${packResetResult.jiraRetiredFallback.length} with ct-pack-retired)`
+                  : ''}
+                , {packResetResult.confluenceDeleted.length} Confluence page(s),{' '}
+                {packResetResult.ledgerRecordsDeleted} ledger record(s), and{' '}
+                {packResetResult.controlsDeleted.length} control(s).
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* ================================================================== */}
       {/* TAB 1: OVERVIEW DASHBOARD                                          */}
@@ -2197,15 +2803,25 @@ export function App(): React.ReactElement {
                 <h3>No controls configured yet</h3>
                 <p className="ct-muted">
                   Create your first live Jira control using real projects, issue types, and
-                  declarative rules — preview the exact scope before saving.
+                  declarative rules — preview the exact scope before saving, or load the 1-click
+                  Sample Pack.
                 </p>
-                <button
-                  type="button"
-                  className="ct-btn ct-btn-primary"
-                  onClick={() => setActiveTab('create')}
-                >
-                  Create Your First Control
-                </button>
+                <div className="ct-btn-row" style={{ justifyContent: 'center' }}>
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-primary"
+                    onClick={() => setActiveTab('setup')}
+                  >
+                    Load 1-Click Sample Pack
+                  </button>
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-secondary"
+                    onClick={() => setActiveTab('create')}
+                  >
+                    Create Your First Control
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="ct-control-list">
@@ -4726,6 +5342,25 @@ const APP_STYLES = `
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
     gap: 12px;
+  }
+  .ct-path-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+  }
+  .ct-path-card {
+    background: #FAFBFC;
+    border: 1px solid #DFE1E6;
+    border-radius: 8px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .ct-path-card h3 {
+    margin: 4px 0 0;
+    font-size: 15px;
   }
   .ct-subbox {
     background: #F7F8F9;

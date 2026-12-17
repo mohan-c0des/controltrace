@@ -160,6 +160,13 @@
     return Math.max(min, Math.min(max, Math.floor(value)));
     }
 
+    function containsRuleType(node: Control['rules'], ruleType: string): boolean {
+    if ('op' in node) {
+        return node.children.some((child) => containsRuleType(child, ruleType));
+    }
+    return node.type === ruleType;
+    }
+
     // ============================================================================
     // 3. EvaluationService Implementation
     // ============================================================================
@@ -979,6 +986,47 @@
             truncated: jiraTruncated,
             capturedAt: nowIso,
         });
+        }
+
+        // For R08 (`linked_item_timing`), Jira Cloud's `issuelinks` payload omits
+        // linked issues' `created` timestamps. Resolve missing linked keys into
+        // `resolvedJiraIndex` without inflating the evaluated population.
+        if (
+        this.jiraClient &&
+        jiraPrimaryEvidence.length > 0 &&
+        containsRuleType(control.rules, 'linked_item_timing')
+        ) {
+        const presentKeys = new Set<string>();
+        const missingLinkedKeys = new Set<string>();
+        for (const rec of jiraPrimaryEvidence) {
+            if (rec.kind === 'jira_issue') {
+            presentKeys.add(rec.key.toUpperCase());
+            }
+        }
+        for (const rec of jiraPrimaryEvidence) {
+            if (rec.kind === 'jira_issue') {
+            for (const link of rec.links) {
+                const key = link.key.toUpperCase();
+                if (!link.createdAt && !presentKeys.has(key)) {
+                missingLinkedKeys.add(key);
+                }
+            }
+            }
+        }
+        if (missingLinkedKeys.size > 0) {
+            const lookup = await resolveJiraIssuesByKeys(
+            this.jiraClient,
+            Array.from(missingLinkedKeys),
+            {
+                capturedAt: nowIso,
+                siteBaseUrl: this.siteBaseUrl,
+            }
+            );
+            resolvedJiraIndex = {
+            ...(resolvedJiraIndex ?? {}),
+            ...lookup.resolvedJiraIndex,
+            };
+        }
         }
 
         // Load user-owned Evidence Ledger records when the control targets `change` or `ledger`
