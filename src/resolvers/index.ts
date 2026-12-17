@@ -21,6 +21,7 @@ import {
   collectJiraEvidence,
   discoverJiraMetadata,
   previewJiraScope,
+  resolveJiraIssuesByKeys,
   type JiraMetadataBundle,
   type JiraScopePreviewResult,
 } from '../adapters/jira';
@@ -33,6 +34,7 @@ import { collectTargetKinds } from '../domain/population';
 import type {
   ActionRecord,
   AuditEvent,
+  ChangeEvidence,
   CollectionReport,
   Control,
   EvaluationDiff,
@@ -72,6 +74,13 @@ import {
   type CreateExceptionInput,
   type TriageFindingInput,
 } from '../services/remediation';
+import {
+  LedgerService,
+  type LedgerImportResult,
+  type LedgerRecordEnvelope,
+  type LedgerRecordInput,
+  type LedgerSummary,
+} from '../services/ledger';
 import {
   createToolHandlers,
   type StoredDraftPlan,
@@ -428,6 +437,32 @@ const ConfirmRepairPlanResolverInputSchema = z.object({
   confirmationNote: z.string().trim().max(500).optional(),
 });
 
+const ListLedgerRecordsInputSchema = z
+  .object({
+    ledgerId: SafeIdSchema.optional(),
+  })
+  .default({});
+
+const ImportLedgerJsonInputSchema = z.object({
+  ledgerId: SafeIdSchema,
+  jsonText: z.string().min(1, 'JSON payload cannot be empty.'),
+  mode: z.enum(['imported', 'manual']).optional(),
+});
+
+const UpsertManualLedgerRecordInputSchema = z.object({
+  ledgerId: SafeIdSchema,
+  record: z.record(z.string(), z.unknown()),
+});
+
+const DeleteLedgerRecordInputSchema = z.object({
+  ledgerId: SafeIdSchema,
+  recordId: SafeIdSchema,
+});
+
+const DeleteLedgerInputSchema = z.object({
+  ledgerId: SafeIdSchema,
+});
+
 // ============================================================================
 // 3. View-Model Output Types
 // ============================================================================
@@ -668,6 +703,12 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
       now: deps.now,
     });
     return { core, governance };
+  }
+
+  function buildLedger(deps: ResolverDeps) {
+    const core = createCoreServices(deps.repos, deps.now);
+    const ledger = new LedgerService(deps.repos, core.audit, deps.now);
+    return { core, ledger };
   }
 
   async function resolveActorDisplayName(deps: ResolverDeps): Promise<string> {
@@ -1000,10 +1041,37 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
           if (targetKinds.includes('change') || targetKinds.includes('ledger')) {
             const ledgerItems = await deps.repos.ledger.listAll();
             evidence.push(...ledgerItems);
+
+            if (deps.jiraClient) {
+              const linkedKeys = new Set<string>();
+              for (const rec of ledgerItems) {
+                if (rec.kind === 'change') {
+                  for (const key of (rec as ChangeEvidence).linkedJiraKeys) {
+                    if (key.trim()) linkedKeys.add(key.trim().toUpperCase());
+                  }
+                }
+              }
+              if (linkedKeys.size > 0) {
+                const lookup = await resolveJiraIssuesByKeys(
+                  deps.jiraClient,
+                  Array.from(linkedKeys),
+                  {
+                    capturedAt: nowIso,
+                    siteBaseUrl: deps.siteBaseUrl,
+                  }
+                );
+                collection.resolvedJiraIndex = lookup.resolvedJiraIndex;
+                collection.jiraLookupFailed = lookup.jiraLookupFailed;
+                if (lookup.errors.length > 0) {
+                  collection.errors = [...(collection.errors ?? []), ...lookup.errors];
+                }
+                evidence.push(...lookup.evidence);
+              }
+            }
           }
         }
 
-        const out = core.controls.dryRunPreview({
+        const preview = core.controls.dryRunPreview({
           control: candidate,
           evidence,
           evaluatedBy: deps.actorAccountId,
@@ -1011,15 +1079,16 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         });
 
         return {
-          validationErrors: out.validationErrors,
+          validationErrors: preview.validationErrors,
           ruleDescription: describeRuleNode(candidate.rules, candidate.name),
-          previewResult: out.previewResult,
+          previewResult: preview.previewResult,
           jql,
         };
       }),
 
     /**
-     * Trigger a live control evaluation (sync fast-path or async chunked job).
+     * Start a live evaluation (synchronous fast path for small scopes, or
+     * async chunked job via `@forge/events` v2 for multi-page scopes) (F04).
      */
     runEvaluation: (
       req: ResolverRequest
@@ -1027,37 +1096,28 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
       withContext(req, async (deps) => {
         const input = RunEvaluationInputSchema.parse(req?.payload ?? {});
         const { evaluations } = buildEvaluationService(deps);
-
-        let actorDisplayName = deps.actorAccountId;
-        if (deps.jiraClient) {
-          try {
-            const me = await deps.jiraClient.getMyself();
-            if (me.displayName?.trim()) {
-              actorDisplayName = me.displayName.trim();
-            }
-          } catch {
-            // Non-fatal: fall back to accountId for permission note.
-          }
-        }
-
+        const actorDisplayName = await resolveActorDisplayName(deps);
         return evaluations.startEvaluation({
           controlId: input.controlId,
           actor: deps.actorAccountId,
           actorDisplayName,
-          forceAsync: input.forceAsync,
-          pageSize: input.pageSize,
           extraJiraFields: input.extraJiraFields,
+          pageSize: input.pageSize,
+          forceAsync: input.forceAsync,
         });
       }),
 
     /**
-     * Poll async job status; when completed, returns the persisted evaluation
-     * and before/after diff so the UI updates seamlessly.
+     * Poll an async evaluation job's progress and return the completed
+     * EvaluationResult + diff automatically once finished (F04).
      */
-    getJobStatus: (req: ResolverRequest): Promise<ResolverResponse<JobStatusData>> =>
+    getJobStatus: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<JobStatusData>> =>
       withContext(req, async (deps) => {
         const input = JobIdInputSchema.parse(req?.payload ?? {});
-        const job = await deps.repos.jobs.get(input.jobId);
+        const { evaluations } = buildEvaluationService(deps);
+        const job = await evaluations.getJobStatus(input.jobId);
         if (!job) {
           throw new ServiceNotFoundError(`Job "${input.jobId}" not found.`);
         }
@@ -1298,6 +1358,86 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
           authorizedBy,
           confirmationNote: parsed.confirmationNote,
         });
+      }),
+
+    /**
+     * List all user-owned Evidence Ledgers with counts and provenance modes (F11).
+     */
+    listLedgers: (req: ResolverRequest): Promise<ResolverResponse<LedgerSummary[]>> =>
+      withContext(req, async (deps) => {
+        const { ledger } = buildLedger(deps);
+        return ledger.listLedgers();
+      }),
+
+    /**
+     * List normalized Evidence Ledger records (all ledgers or filtered by ledgerId) (F11).
+     */
+    listLedgerRecords: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<LedgerRecordEnvelope[]>> =>
+      withContext(req, async (deps) => {
+        const parsed = ListLedgerRecordsInputSchema.parse(req?.payload ?? {});
+        const { ledger } = buildLedger(deps);
+        return ledger.listRecords(parsed.ledgerId);
+      }),
+
+    /**
+     * Validate and import a JSON batch of change or generic ledger records (F11).
+     */
+    importLedgerJson: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<LedgerImportResult>> =>
+      withContext(req, async (deps) => {
+        const parsed = ImportLedgerJsonInputSchema.parse(req?.payload ?? {});
+        const { ledger } = buildLedger(deps);
+        const actor = await resolveActorDisplayName(deps);
+        return ledger.importJson(parsed, actor);
+      }),
+
+    /**
+     * Create or manually edit a single Evidence Ledger record, stamping `mode: 'manual'`,
+     * `editedBy`, and `lastEditedAt` (F11).
+     */
+    upsertManualLedgerRecord: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<LedgerRecordEnvelope>> =>
+      withContext(req, async (deps) => {
+        const parsed = UpsertManualLedgerRecordInputSchema.parse(req?.payload ?? {});
+        const { ledger } = buildLedger(deps);
+        const actor = await resolveActorDisplayName(deps);
+        return ledger.upsertManualRecord(
+          {
+            ledgerId: parsed.ledgerId,
+            record: parsed.record as unknown as LedgerRecordInput,
+          },
+          actor
+        );
+      }),
+
+    /**
+     * Delete a single Evidence Ledger record and write an audit event (F11).
+     */
+    deleteLedgerRecord: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<{ deleted: boolean }>> =>
+      withContext(req, async (deps) => {
+        const parsed = DeleteLedgerRecordInputSchema.parse(req?.payload ?? {});
+        const { ledger } = buildLedger(deps);
+        const actor = await resolveActorDisplayName(deps);
+        return ledger.deleteRecord(parsed.ledgerId, parsed.recordId, actor);
+      }),
+
+    /**
+     * Delete an entire Evidence Ledger and all records inside it (F11).
+     */
+    deleteLedger: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<{ deletedCount: number }>> =>
+      withContext(req, async (deps) => {
+        const parsed = DeleteLedgerInputSchema.parse(req?.payload ?? {});
+        const { ledger } = buildLedger(deps);
+        const actor = await resolveActorDisplayName(deps);
+        return ledger.deleteLedger(parsed.ledgerId, actor);
       }),
   };
 

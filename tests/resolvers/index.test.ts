@@ -236,14 +236,24 @@ function createResolverHarness(options: HarnessOptions = {}) {
 
       if (req.path === '/rest/api/3/search/jql') {
         const body = (req.body ?? {}) as {
+          jql?: string;
           nextPageToken?: string;
           maxResults?: number;
         };
+        const all = getCurrentIssues();
+        if (body.jql && body.jql.startsWith('key in (')) {
+          const requestedKeys = Array.from(
+            body.jql.matchAll(/"([A-Z][A-Z0-9_]+-\d+)"/g)
+          ).map((m) => (m[1] ?? '').toUpperCase());
+          const keySet = new Set(requestedKeys);
+          const matched = all.filter((i) => keySet.has(i.key.toUpperCase()));
+          return jsonResponse(200, { issues: matched, isLast: true });
+        }
+
         const offset = body.nextPageToken?.startsWith('offset:')
           ? Number(body.nextPageToken.slice('offset:'.length)) || 0
           : 0;
         const limit = Math.max(1, Math.min(100, body.maxResults ?? 50));
-        const all = getCurrentIssues();
         const slice = all.slice(offset, offset + limit);
         const nextOffset = offset + slice.length;
         const hasMore = nextOffset < all.length;
@@ -698,7 +708,13 @@ test('resolvers enforce cloudId tenant isolation, redact secrets on error, degra
   assert.ok(registeredKeys.includes('approveException'));
   assert.ok(registeredKeys.includes('draftRepairPlan'));
   assert.ok(registeredKeys.includes('confirmRepairPlan'));
-  assert.equal(registeredKeys.length, 25);
+  assert.ok(registeredKeys.includes('listLedgers'));
+  assert.ok(registeredKeys.includes('listLedgerRecords'));
+  assert.ok(registeredKeys.includes('importLedgerJson'));
+  assert.ok(registeredKeys.includes('upsertManualLedgerRecord'));
+  assert.ok(registeredKeys.includes('deleteLedgerRecord'));
+  assert.ok(registeredKeys.includes('deleteLedger'));
+  assert.equal(registeredKeys.length, 31);
 });
 
 // ============================================================================
@@ -876,4 +892,187 @@ test('WP08 resolvers support finding triage, separation-of-duties exceptions, an
   assert.equal(confirm2.ok, true);
   assert.equal(harness.createdIssues.length, 1);
   assert.equal(harness.createdLinks.length, 1);
+});
+
+// ============================================================================
+// 7. WP09 Evidence Ledger & Cross-System C2 Resolvers
+// ============================================================================
+
+test('WP09 resolvers import/edit/delete Evidence Ledger records and evaluate cross-system C2 against live Jira keys', async () => {
+  const harness = createResolverHarness();
+  const ctx = makeContext(SITE_A, 'acc-mohan');
+
+  // 1. Import 2 PR change records (PR-301 passes, PR-302 fails missing link & approvals)
+  const imported = await harness.resolvers.importLedgerJson({
+    context: ctx,
+    payload: {
+      ledgerId: 'auth-changes',
+      jsonText: JSON.stringify([
+        {
+          changeId: 'PR-301',
+          repository: 'identity-service',
+          title: 'Enforce token binding',
+          changedPaths: ['auth/token.ts'],
+          linkedJiraKeys: ['KAN-1'],
+          approvals: [
+            { by: 'priya', group: 'security-reviewers', at: '2026-12-10T09:00:00.000Z' },
+          ],
+          checks: [{ name: 'ci-security', status: 'pass' }],
+          mergedAt: '2026-12-10T10:00:00.000Z',
+        },
+        {
+          changeId: 'PR-302',
+          repository: 'identity-service',
+          title: 'Emergency fallback patch',
+          changedPaths: ['auth/fallback.ts'],
+          linkedJiraKeys: [],
+          approvals: [],
+          checks: [{ name: 'ci-security', status: 'pass' }],
+          mergedAt: '2026-12-10T11:00:00.000Z',
+        },
+      ]),
+    },
+  });
+  assert.equal(imported.ok, true);
+  if (!imported.ok) return;
+  assert.equal(imported.data.importedCount, 2);
+
+  const ledgers = await harness.resolvers.listLedgers({ context: ctx });
+  assert.equal(ledgers.ok, true);
+  if (ledgers.ok) {
+    assert.equal(ledgers.data.length, 1);
+    assert.equal(ledgers.data[0]?.changeCount, 2);
+  }
+
+  // 2. Dry-run & create a cross-system C2 control targeting Ledger PRs + live Jira keys
+  const c2Payload = {
+    id: 'ctl_wp09_c2',
+    name: 'Auth code changes require Jira link and pre-merge security approval',
+    statement: 'Sensitive auth changes must link to a Jira issue and have pre-merge security approval.',
+    owner: 'identity-sec',
+    severity: 'critical' as const,
+    reviewWindowDays: 30,
+    scope: {
+      jira: { projects: ['KAN'] },
+      ledger: { recordTypes: ['pull_request'], repositories: ['identity-service'] },
+      pathPatterns: ['auth/'],
+      maxRecords: 200,
+    },
+    rules: {
+      op: 'all' as const,
+      children: [
+        {
+          id: 'r09_link',
+          type: 'linked_issue_required' as const,
+          label: 'Linked Jira issue exists',
+          severity: 'high' as const,
+          appliesTo: 'change' as const,
+          params: {},
+        },
+        {
+          id: 'r10_approval',
+          type: 'reviewer_approval' as const,
+          label: 'Security reviewer approved',
+          severity: 'critical' as const,
+          appliesTo: 'change' as const,
+          params: { group: 'security-reviewers', min: 1 },
+        },
+        {
+          id: 'r11_before_merge',
+          type: 'approval_before_merge' as const,
+          label: 'Approved before merge',
+          severity: 'critical' as const,
+          appliesTo: 'change' as const,
+          params: { group: 'security-reviewers' },
+        },
+      ],
+    },
+    allowEmptyPopulation: false,
+  };
+
+  const dryRun = await harness.resolvers.dryRunControl({
+    context: ctx,
+    payload: { control: c2Payload },
+  });
+  assert.equal(dryRun.ok, true);
+  if (dryRun.ok) {
+    assert.equal(dryRun.data.previewResult.state, 'degraded');
+    assert.equal(dryRun.data.previewResult.counts.passed, 1);
+    assert.equal(dryRun.data.previewResult.counts.failed, 1);
+  }
+
+  const created = await harness.resolvers.createControl({
+    context: ctx,
+    payload: c2Payload,
+  });
+  assert.equal(created.ok, true);
+
+  const eval1 = await harness.resolvers.runEvaluation({
+    context: ctx,
+    payload: { controlId: 'ctl_wp09_c2' },
+  });
+  assert.equal(eval1.ok, true);
+  if (!eval1.ok) return;
+  assert.equal(eval1.data.evaluation?.state, 'degraded');
+  assert.equal(eval1.data.evaluation?.confidence, 'moderate');
+
+  // 3. Manually edit PR-302 via upsertManualLedgerRecord -> Recheck flips to ready_for_review (confidence capped at moderate)
+  const edited = await harness.resolvers.upsertManualLedgerRecord({
+    context: ctx,
+    payload: {
+      ledgerId: 'auth-changes',
+      record: {
+        changeId: 'PR-302',
+        repository: 'identity-service',
+        title: 'Emergency fallback patch (linked & approved)',
+        changedPaths: ['auth/fallback.ts'],
+        linkedJiraKeys: ['KAN-1'],
+        approvals: [
+          { by: 'sec-lead', group: 'security-reviewers', at: '2026-12-10T10:30:00.000Z' },
+        ],
+        checks: [{ name: 'ci-security', status: 'pass' }],
+        mergedAt: '2026-12-10T11:00:00.000Z',
+      },
+    },
+  });
+  assert.equal(edited.ok, true);
+  if (edited.ok) {
+    assert.equal(edited.data.record.provenance.mode, 'manual');
+    assert.equal(edited.data.record.provenance.editedBy, 'Mohan Krishna');
+  }
+
+  const eval2 = await harness.resolvers.runEvaluation({
+    context: ctx,
+    payload: { controlId: 'ctl_wp09_c2' },
+  });
+  assert.equal(eval2.ok, true);
+  if (eval2.ok) {
+    assert.equal(eval2.data.evaluation?.state, 'ready_for_review');
+    assert.equal(eval2.data.evaluation?.confidence, 'moderate');
+    assert.equal(eval2.data.diff?.stateFrom, 'degraded');
+    assert.equal(eval2.data.diff?.stateTo, 'ready_for_review');
+    assert.ok((eval2.data.diff?.resolved.length ?? 0) >= 2);
+  }
+
+  // 4. Delete single record & delete ledger
+  const delRec = await harness.resolvers.deleteLedgerRecord({
+    context: ctx,
+    payload: { ledgerId: 'auth-changes', recordId: 'PR-302' },
+  });
+  assert.equal(delRec.ok, true);
+  if (delRec.ok) assert.equal(delRec.data.deleted, true);
+
+  const remaining = await harness.resolvers.listLedgerRecords({
+    context: ctx,
+    payload: { ledgerId: 'auth-changes' },
+  });
+  assert.equal(remaining.ok, true);
+  if (remaining.ok) assert.equal(remaining.data.length, 1);
+
+  const delLedger = await harness.resolvers.deleteLedger({
+    context: ctx,
+    payload: { ledgerId: 'auth-changes' },
+  });
+  assert.equal(delLedger.ok, true);
+  if (delLedger.ok) assert.equal(delLedger.data.deletedCount, 1);
 });

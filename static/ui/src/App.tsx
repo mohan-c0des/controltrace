@@ -246,13 +246,62 @@ interface EvidenceRecord {
   assignee?: string;
   dueDate?: string;
   title?: string;
+  repository?: string;
+  changeId?: string;
+  changedPaths?: string[];
+  linkedJiraKeys?: string[];
+  approvals?: ChangeApproval[];
+  checks?: ChangeCheck[];
+  mergedAt?: string;
+  exceptionId?: string;
+  recordType?: string;
+  subject?: string;
+  occurredAt?: string;
   provenance: {
     mode: 'live' | 'imported' | 'manual';
     system: string;
     sourceId: string;
     sourceUrl?: string;
     capturedAt: string;
+    lastEditedAt?: string;
+    editedBy?: string;
   };
+}
+
+interface ChangeApproval {
+  by: string;
+  group?: string;
+  at?: string;
+}
+
+interface ChangeCheck {
+  name: string;
+  status: 'pass' | 'fail' | 'pending';
+  at?: string;
+}
+
+interface LedgerSummary {
+  ledgerId: string;
+  recordCount: number;
+  changeCount: number;
+  genericCount: number;
+  modes: ('live' | 'imported' | 'manual')[];
+  lastCapturedAt?: string;
+}
+
+interface LedgerRecordEnvelope {
+  ledgerId: string;
+  recordId: string;
+  record: EvidenceRecord;
+}
+
+interface LedgerImportResult {
+  ledgerId: string;
+  mode: 'imported' | 'manual';
+  importedCount: number;
+  updatedCount: number;
+  totalProcessed: number;
+  records: LedgerRecordEnvelope[];
 }
 
 interface StoredHistoryItem {
@@ -416,7 +465,10 @@ interface JobStatusData {
   diff?: EvaluationDiff | null;
 }
 
-type ActiveTab = 'overview' | 'detail' | 'create' | 'audit';
+type ActiveTab = 'overview' | 'detail' | 'create' | 'ledger' | 'audit';
+type BuilderMode = 'jira' | 'change';
+type ApprovalFormMode = 'omit' | 'none' | 'approved';
+type CheckFormMode = 'omit' | 'pass' | 'fail' | 'pending';
 
 // ============================================================================
 // 2. Formatting & Badge Styling Helpers
@@ -522,7 +574,13 @@ interface BuilderRuleDraft {
     | 'link_required'
     | 'due_date_met'
     | 'within_sla_days'
-    | 'status_allowed';
+    | 'status_allowed'
+    | 'linked_issue_required'
+    | 'reviewer_approval'
+    | 'approval_before_merge'
+    | 'exception_valid'
+    | 'checks_passed'
+    | 'source_consistency';
   label: string;
   severity: Severity;
   params: Record<string, string | number | boolean | string[]>;
@@ -569,6 +627,59 @@ function defaultRuleDrafts(): BuilderRuleDraft[] {
       label: 'Issue resolved within 14 days',
       severity: 'high',
       params: { days: 14, from: 'createdAt', to: 'resolvedAt' },
+    },
+  ];
+}
+
+function defaultChangeRuleDrafts(): BuilderRuleDraft[] {
+  return [
+    {
+      enabled: true,
+      id: 'r09_linked_jira',
+      type: 'linked_issue_required',
+      label: 'Linked Jira security issue exists',
+      severity: 'high',
+      params: {},
+    },
+    {
+      enabled: true,
+      id: 'r10_sec_approval',
+      type: 'reviewer_approval',
+      label: 'Security reviewer approved',
+      severity: 'critical',
+      params: { group: 'security-reviewers', min: 1 },
+    },
+    {
+      enabled: true,
+      id: 'r11_before_merge',
+      type: 'approval_before_merge',
+      label: 'Approval occurred before merge',
+      severity: 'critical',
+      params: { group: 'security-reviewers' },
+    },
+    {
+      enabled: true,
+      id: 'r12_exception',
+      type: 'exception_valid',
+      label: 'Any referenced exception is valid & unexpired',
+      severity: 'high',
+      params: {},
+    },
+    {
+      enabled: true,
+      id: 'r13_ci_checks',
+      type: 'checks_passed',
+      label: 'Required automated CI checks passed',
+      severity: 'medium',
+      params: { requiredChecks: ['ci-security'] },
+    },
+    {
+      enabled: false,
+      id: 'r14_consistency',
+      type: 'source_consistency',
+      label: 'Jira and change evidence agree on linked keys',
+      severity: 'medium',
+      params: {},
     },
   ];
 }
@@ -631,6 +742,7 @@ export function App(): React.ReactElement {
 
   // Builder state
   const [metadata, setMetadata] = useState<JiraMetadataBundle | null>(null);
+  const [builderMode, setBuilderMode] = useState<BuilderMode>('jira');
   const [builderName, setBuilderName] = useState(
     'Critical security issues are owned and scheduled'
   );
@@ -649,9 +761,44 @@ export function App(): React.ReactElement {
   const [builderGroupMin, setBuilderGroupMin] = useState(1);
   const [builderAllowEmpty, setBuilderAllowEmpty] = useState(false);
   const [builderRules, setBuilderRules] = useState<BuilderRuleDraft[]>(defaultRuleDrafts);
+  const [builderChangeRules, setBuilderChangeRules] =
+    useState<BuilderRuleDraft[]>(defaultChangeRuleDrafts);
+  const [builderRepos, setBuilderRepos] = useState('identity-service');
+  const [builderPathPatterns, setBuilderPathPatterns] = useState('auth/, identity/');
+  const [builderReviewerGroup, setBuilderReviewerGroup] = useState('security-reviewers');
+  const [builderRequiredJiraLabel, setBuilderRequiredJiraLabel] = useState('');
   const [scopePreview, setScopePreview] = useState<ScopePreviewData | null>(null);
   const [dryRunResult, setDryRunResult] = useState<DryRunData | null>(null);
   const [builderBusy, setBuilderBusy] = useState<'preview' | 'dryrun' | 'save' | null>(null);
+
+  // WP09 Evidence Ledger state (F11)
+  const [ledgers, setLedgers] = useState<LedgerSummary[]>([]);
+  const [ledgerRecords, setLedgerRecords] = useState<LedgerRecordEnvelope[]>([]);
+  const [selectedLedgerFilter, setSelectedLedgerFilter] = useState('');
+  const [loadingLedger, setLoadingLedger] = useState(false);
+  const [ledgerBusy, setLedgerBusy] = useState<'import' | 'manual' | 'delete' | null>(null);
+  const [confirmDeleteLedgerId, setConfirmDeleteLedgerId] = useState<string | null>(null);
+  const [importLedgerId, setImportLedgerId] = useState('auth-changes');
+  const [importJsonText, setImportJsonText] = useState('');
+  const [showManualForm, setShowManualForm] = useState(false);
+  const [manualLedgerId, setManualLedgerId] = useState('auth-changes');
+  const [manualChangeId, setManualChangeId] = useState('');
+  const [manualRepo, setManualRepo] = useState('identity-service');
+  const [manualTitle, setManualTitle] = useState('');
+  const [manualPaths, setManualPaths] = useState('auth/login.ts');
+  const [manualJiraKeys, setManualJiraKeys] = useState('');
+  const [manualMergedAt, setManualMergedAt] = useState(() => new Date().toISOString().slice(0, 19) + 'Z');
+  const [manualExceptionId, setManualExceptionId] = useState('');
+  const [manualSourceUrl, setManualSourceUrl] = useState('');
+  const [manualApprovalMode, setManualApprovalMode] = useState<ApprovalFormMode>('approved');
+  const [manualApprovalBy, setManualApprovalBy] = useState('priya-sec');
+  const [manualApprovalGroup, setManualApprovalGroup] = useState('security-reviewers');
+  const [manualApprovalAt, setManualApprovalAt] = useState(() => {
+    const earlier = new Date(Date.now() - 60 * 60 * 1000);
+    return earlier.toISOString().slice(0, 19) + 'Z';
+  });
+  const [manualCheckMode, setManualCheckMode] = useState<CheckFormMode>('pass');
+  const [manualCheckName, setManualCheckName] = useState('ci-security');
 
   // Audit filter state
   const [auditControlFilter, setAuditControlFilter] = useState('');
@@ -705,6 +852,31 @@ export function App(): React.ReactElement {
     }
   }, []);
 
+  const loadLedger = useCallback(async (ledgerId?: string) => {
+    setLoadingLedger(true);
+    const [ledgersRes, recordsRes] = await Promise.all([
+      callResolver<LedgerSummary[]>('listLedgers'),
+      callResolver<LedgerRecordEnvelope[]>(
+        'listLedgerRecords',
+        ledgerId ? { ledgerId } : {}
+      ),
+    ]);
+    setLoadingLedger(false);
+    if (ledgersRes.ok) {
+      setLedgers(ledgersRes.data);
+    } else {
+      setBanner({ tone: 'error', text: `Could not load ledgers: ${ledgersRes.error.message}` });
+    }
+    if (recordsRes.ok) {
+      setLedgerRecords(recordsRes.data);
+    } else {
+      setBanner({
+        tone: 'error',
+        text: `Could not load ledger records: ${recordsRes.error.message}`,
+      });
+    }
+  }, []);
+
   const loadProjectMetadata = useCallback(async (projectKey?: string) => {
     const res = await callResolver<JiraMetadataBundle>(
       'discoverJiraMetadata',
@@ -733,9 +905,9 @@ export function App(): React.ReactElement {
         text: `Failed to initialize workspace: ${wsRes.error.message}`,
       });
     }
-    await loadOverview();
+    await Promise.all([loadOverview(), loadLedger()]);
     setLoadingWorkspace(false);
-  }, [loadOverview, loadProjectMetadata]);
+  }, [loadLedger, loadOverview, loadProjectMetadata]);
 
   useEffect(() => {
     void bootstrap();
@@ -1122,10 +1294,321 @@ export function App(): React.ReactElement {
   };
 
   // --------------------------------------------------------------------------
+  // WP09 Evidence Ledger Handlers (Import, Manual Edit & Delete — F11)
+  // --------------------------------------------------------------------------
+
+  const handleInsertExamplePrBatch = () => {
+    const projKey = workspace?.extensionProjectKey || workspace?.projects[0]?.key || 'KAN';
+    const now = new Date();
+    const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000).toISOString();
+    const twoHoursAgo = new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString();
+    const example = [
+      {
+        changeId: 'PR-101',
+        repository: 'identity-service',
+        title: 'Harden OAuth callback token validation',
+        author: workspace?.actor.displayName || 'dev-alice',
+        changedPaths: ['auth/oauth/callback.ts'],
+        linkedJiraKeys: [`${projKey}-1`],
+        approvals: [
+          {
+            by: 'priya-sec',
+            group: 'security-reviewers',
+            at: twoHoursAgo,
+          },
+        ],
+        checks: [{ name: 'ci-security', status: 'pass' }],
+        mergedAt: oneHourAgo,
+      },
+      {
+        changeId: 'PR-102',
+        repository: 'identity-service',
+        title: 'Emergency login fallback patch (missing link & approval)',
+        author: 'dev-bob',
+        changedPaths: ['auth/login/fallback.ts'],
+        linkedJiraKeys: [],
+        approvals: [],
+        checks: [{ name: 'ci-security', status: 'fail' }],
+        mergedAt: oneHourAgo,
+      },
+    ];
+    setImportJsonText(JSON.stringify(example, null, 2));
+  };
+
+  const handleImportLedgerJson = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!importLedgerId.trim() || !importJsonText.trim()) {
+      setBanner({ tone: 'warning', text: 'Provide both a ledger ID and JSON payload.' });
+      return;
+    }
+    setLedgerBusy('import');
+    const res = await callResolver<LedgerImportResult>('importLedgerJson', {
+      ledgerId: importLedgerId.trim(),
+      jsonText: importJsonText,
+      mode: 'imported',
+    });
+    setLedgerBusy(null);
+    if (!res.ok) {
+      setBanner({ tone: 'error', text: `Ledger import failed: ${res.error.message}` });
+      return;
+    }
+    setBanner({
+      tone: 'success',
+      text: `Imported into "${res.data.ledgerId}": ${res.data.importedCount} created, ${res.data.updatedCount} updated (mode: imported).`,
+    });
+    await loadLedger(selectedLedgerFilter || undefined);
+  };
+
+  const openManualEditorForRecord = (env?: LedgerRecordEnvelope) => {
+    if (!env) {
+      const projKey = workspace?.extensionProjectKey || workspace?.projects[0]?.key || 'KAN';
+      setManualLedgerId(selectedLedgerFilter || importLedgerId || 'auth-changes');
+      setManualChangeId(`PR-${Math.floor(200 + Math.random() * 700)}`);
+      setManualRepo('identity-service');
+      setManualTitle('');
+      setManualPaths('auth/session.ts');
+      setManualJiraKeys(`${projKey}-1`);
+      const nowIso = new Date().toISOString().slice(0, 19) + 'Z';
+      const earlierIso = new Date(Date.now() - 60 * 60 * 1000).toISOString().slice(0, 19) + 'Z';
+      setManualMergedAt(nowIso);
+      setManualExceptionId('');
+      setManualSourceUrl('');
+      setManualApprovalMode('approved');
+      setManualApprovalBy('priya-sec');
+      setManualApprovalGroup('security-reviewers');
+      setManualApprovalAt(earlierIso);
+      setManualCheckMode('pass');
+      setManualCheckName('ci-security');
+      setShowManualForm(true);
+      return;
+    }
+
+    const rec = env.record;
+    setManualLedgerId(env.ledgerId);
+    setManualChangeId(rec.changeId || env.recordId);
+    setManualRepo(rec.repository || 'identity-service');
+    setManualTitle(rec.title || '');
+    setManualPaths((rec.changedPaths || []).join(', '));
+    setManualJiraKeys((rec.linkedJiraKeys || []).join(', '));
+    setManualMergedAt(rec.mergedAt || new Date().toISOString().slice(0, 19) + 'Z');
+    setManualExceptionId(rec.exceptionId || '');
+    setManualSourceUrl(rec.provenance.sourceUrl || '');
+
+    if (rec.approvals === undefined) {
+      setManualApprovalMode('omit');
+    } else if (rec.approvals.length === 0) {
+      setManualApprovalMode('none');
+    } else {
+      setManualApprovalMode('approved');
+      setManualApprovalBy(rec.approvals[0]?.by || 'priya-sec');
+      setManualApprovalGroup(rec.approvals[0]?.group || 'security-reviewers');
+      setManualApprovalAt(rec.approvals[0]?.at || '');
+    }
+
+    if (!rec.checks || rec.checks.length === 0) {
+      setManualCheckMode('omit');
+      setManualCheckName('ci-security');
+    } else {
+      setManualCheckMode(rec.checks[0]?.status || 'pass');
+      setManualCheckName(rec.checks[0]?.name || 'ci-security');
+    }
+
+    setShowManualForm(true);
+  };
+
+  const handleSaveManualRecord = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualLedgerId.trim() || !manualChangeId.trim() || !manualRepo.trim() || !manualTitle.trim()) {
+      setBanner({
+        tone: 'warning',
+        text: 'Ledger ID, Change ID, Repository, and Title are required.',
+      });
+      return;
+    }
+
+    const changedPaths = manualPaths
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const linkedJiraKeys = manualJiraKeys
+      .split(',')
+      .map((k) => k.trim().toUpperCase())
+      .filter(Boolean);
+
+    const recordPayload: Record<string, unknown> = {
+      kind: 'change',
+      changeId: manualChangeId.trim(),
+      repository: manualRepo.trim(),
+      title: manualTitle.trim(),
+      changedPaths,
+      linkedJiraKeys,
+    };
+
+    if (manualMergedAt.trim()) recordPayload.mergedAt = manualMergedAt.trim();
+    if (manualExceptionId.trim()) recordPayload.exceptionId = manualExceptionId.trim();
+    if (manualSourceUrl.trim()) recordPayload.sourceUrl = manualSourceUrl.trim();
+
+    if (manualApprovalMode === 'none') {
+      recordPayload.approvals = [];
+    } else if (manualApprovalMode === 'approved') {
+      recordPayload.approvals = [
+        {
+          by: manualApprovalBy.trim() || 'sec-reviewer',
+          group: manualApprovalGroup.trim() || undefined,
+          at: manualApprovalAt.trim() || undefined,
+        },
+      ];
+    }
+
+    if (manualCheckMode !== 'omit') {
+      recordPayload.checks = [
+        {
+          name: manualCheckName.trim() || 'ci-security',
+          status: manualCheckMode,
+        },
+      ];
+    }
+
+    setLedgerBusy('manual');
+    const res = await callResolver<LedgerRecordEnvelope>('upsertManualLedgerRecord', {
+      ledgerId: manualLedgerId.trim(),
+      record: recordPayload,
+    });
+    setLedgerBusy(null);
+
+    if (!res.ok) {
+      setBanner({ tone: 'error', text: `Could not save manual record: ${res.error.message}` });
+      return;
+    }
+
+    setShowManualForm(false);
+    setBanner({
+      tone: 'success',
+      text: `Saved "${res.data.recordId}" in "${res.data.ledgerId}" (mode: manual, edited by ${res.data.record.provenance.editedBy ?? 'you'}). Run Live Recheck on C2 controls to see the diff.`,
+    });
+    await loadLedger(selectedLedgerFilter || undefined);
+  };
+
+  const handleDeleteLedgerRecord = async (ledgerId: string, recordId: string) => {
+    setLedgerBusy('delete');
+    const res = await callResolver<{ deleted: boolean }>('deleteLedgerRecord', {
+      ledgerId,
+      recordId,
+    });
+    setLedgerBusy(null);
+    if (!res.ok) {
+      setBanner({ tone: 'error', text: `Delete failed: ${res.error.message}` });
+      return;
+    }
+    setBanner({ tone: 'success', text: `Deleted "${recordId}" from ledger "${ledgerId}".` });
+    await loadLedger(selectedLedgerFilter || undefined);
+  };
+
+  const handleDeleteLedger = async (ledgerId: string) => {
+    setLedgerBusy('delete');
+    const res = await callResolver<{ deletedCount: number }>('deleteLedger', { ledgerId });
+    setLedgerBusy(null);
+    setConfirmDeleteLedgerId(null);
+    if (!res.ok) {
+      setBanner({ tone: 'error', text: `Delete ledger failed: ${res.error.message}` });
+      return;
+    }
+    if (selectedLedgerFilter === ledgerId) {
+      setSelectedLedgerFilter('');
+    }
+    setBanner({
+      tone: 'success',
+      text: `Deleted ledger "${ledgerId}" (${res.data.deletedCount} record(s)).`,
+    });
+    await loadLedger();
+  };
+
+  // --------------------------------------------------------------------------
   // Control Builder Payload Assembly
   // --------------------------------------------------------------------------
 
+  const switchBuilderMode = (nextMode: BuilderMode) => {
+    setBuilderMode(nextMode);
+    setScopePreview(null);
+    setDryRunResult(null);
+    if (nextMode === 'change') {
+      setBuilderName('Production auth changes require Jira link and pre-merge approval');
+      setBuilderStatement(
+        'Every sensitive auth code change in the Evidence Ledger must link to a live Jira issue, have pre-merge approval from security-reviewers, and pass required CI checks.'
+      );
+      setBuilderSeverity('critical');
+    } else {
+      setBuilderName('Critical security issues are owned and scheduled');
+      setBuilderStatement(
+        'Every in-scope security issue must have an assigned owner, a due date, and meet its target due date.'
+      );
+      setBuilderSeverity('high');
+    }
+  };
+
   const buildCandidatePayload = () => {
+    if (builderMode === 'change') {
+      const repos = builderRepos
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const pathPatterns = builderPathPatterns
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const activeChangeRules = builderChangeRules
+        .filter((r) => r.enabled)
+        .map((r) => {
+          const params: Record<string, string | number | boolean | string[]> = { ...r.params };
+          if (r.type === 'reviewer_approval' || r.type === 'approval_before_merge') {
+            if (builderReviewerGroup.trim()) {
+              params.group = builderReviewerGroup.trim();
+            } else {
+              delete params.group;
+            }
+          }
+          if (r.type === 'linked_issue_required') {
+            if (builderRequiredJiraLabel.trim()) {
+              params.label = builderRequiredJiraLabel.trim();
+            } else {
+              delete params.label;
+            }
+          }
+          return {
+            id: r.id,
+            type: r.type,
+            label: r.label,
+            severity: r.severity,
+            appliesTo: 'change' as const,
+            params,
+          };
+        });
+
+      return {
+        name: builderName.trim(),
+        statement: builderStatement.trim(),
+        owner: builderOwner.trim() || undefined,
+        severity: builderSeverity,
+        reviewWindowDays: Math.max(0, Number(builderWindowDays) || 30),
+        scope: {
+          jira: builderProjectKey ? { projects: [builderProjectKey] } : undefined,
+          ledger: {
+            recordTypes: ['pull_request'],
+            repositories: repos.length > 0 ? repos : undefined,
+          },
+          pathPatterns: pathPatterns.length > 0 ? pathPatterns : undefined,
+          maxRecords: Math.max(1, Math.min(2000, Number(builderMaxRecords) || 200)),
+        },
+        rules: {
+          op: builderGroupOp,
+          min: builderGroupOp === 'at_least' ? Math.max(1, builderGroupMin) : undefined,
+          children: activeChangeRules,
+        },
+        allowEmptyPopulation: builderAllowEmpty,
+      };
+    }
+
     const activeRules = builderRules
       .filter((r) => r.enabled)
       .map((r) => ({
@@ -1213,7 +1696,7 @@ export function App(): React.ReactElement {
   const handleCreateControl = async (e: React.FormEvent) => {
     e.preventDefault();
     const candidate = buildCandidatePayload();
-    if (!builderProjectKey) {
+    if (builderMode === 'jira' && !builderProjectKey) {
       setBanner({ tone: 'warning', text: 'Select a Jira project first.' });
       return;
     }
@@ -1424,6 +1907,16 @@ export function App(): React.ReactElement {
           }}
         >
           + Create Control
+        </button>
+        <button
+          type="button"
+          className={`ct-tab ${activeTab === 'ledger' ? 'ct-tab-active' : ''}`}
+          onClick={() => {
+            setActiveTab('ledger');
+            void loadLedger(selectedLedgerFilter || undefined);
+          }}
+        >
+          Evidence Ledger ({ledgers.reduce((sum, l) => sum + l.recordCount, 0)})
         </button>
         <button
           type="button"
@@ -2506,9 +2999,9 @@ export function App(): React.ReactElement {
                         <tr>
                           <th>Record</th>
                           <th>Summary / Title</th>
-                          <th>Status</th>
-                          <th>Owner</th>
-                          <th>Due Date</th>
+                          <th>Status / Scope</th>
+                          <th>Owner / Links</th>
+                          <th>Date</th>
                           <th>Provenance</th>
                         </tr>
                       </thead>
@@ -2522,20 +3015,61 @@ export function App(): React.ReactElement {
                                   className="ct-btn-link"
                                   onClick={() => void openExternalUrl(rec.provenance.sourceUrl)}
                                 >
-                                  {rec.key ?? rec.provenance.sourceId} ↗
+                                  {rec.key ?? rec.changeId ?? rec.provenance.sourceId} ↗
                                 </button>
                               ) : (
-                                rec.key ?? rec.provenance.sourceId
+                                rec.key ?? rec.changeId ?? rec.provenance.sourceId
                               )}
                             </td>
-                            <td>{rec.summary ?? rec.title ?? '—'}</td>
-                            <td>{rec.status ?? '—'}</td>
-                            <td>{rec.assignee ?? <span className="ct-text-fail">Unassigned</span>}</td>
-                            <td>{rec.dueDate ?? '—'}</td>
                             <td>
-                              <span className="ct-pill ct-pill-neutral">
+                              <div>{rec.summary ?? rec.title ?? rec.subject ?? '—'}</div>
+                              {rec.changedPaths && rec.changedPaths.length > 0 && (
+                                <div className="ct-small ct-muted">
+                                  Paths: {rec.changedPaths.join(', ')}
+                                </div>
+                              )}
+                            </td>
+                            <td className="ct-small">
+                              {rec.kind === 'change'
+                                ? `${rec.repository ?? 'repo'} · ${
+                                    rec.approvals === undefined
+                                      ? 'approvals unknown'
+                                      : `${rec.approvals.length} approval(s)`
+                                  }`
+                                : rec.status ?? rec.recordType ?? '—'}
+                            </td>
+                            <td className="ct-small">
+                              {rec.kind === 'change' ? (
+                                rec.linkedJiraKeys && rec.linkedJiraKeys.length > 0 ? (
+                                  rec.linkedJiraKeys.join(', ')
+                                ) : (
+                                  <span className="ct-text-fail">No Jira key</span>
+                                )
+                              ) : (
+                                rec.assignee ?? <span className="ct-text-fail">Unassigned</span>
+                              )}
+                            </td>
+                            <td className="ct-small">
+                              {rec.dueDate ??
+                                (rec.mergedAt ? formatDateTime(rec.mergedAt) : undefined) ??
+                                (rec.occurredAt ? formatDateTime(rec.occurredAt) : undefined) ??
+                                '—'}
+                            </td>
+                            <td>
+                              <span
+                                className={`ct-pill ${
+                                  rec.provenance.mode === 'live'
+                                    ? 'ct-pill-pass'
+                                    : 'ct-pill-warn'
+                                }`}
+                              >
                                 {rec.provenance.mode} · {rec.provenance.system}
                               </span>
+                              {rec.provenance.editedBy && (
+                                <div className="ct-small ct-muted ct-mt-4">
+                                  Edited by {rec.provenance.editedBy}
+                                </div>
+                              )}
                             </td>
                           </tr>
                         ))}
@@ -2550,16 +3084,45 @@ export function App(): React.ReactElement {
       )}
 
       {/* ================================================================== */}
-      {/* TAB 3: CREATE CONTROL (LIVE JIRA BUILDER + SCOPE PREVIEW)          */}
+      {/* TAB 3: CREATE CONTROL (LIVE JIRA + CROSS-SYSTEM C2 BUILDER)        */}
       {/* ================================================================== */}
       {activeTab === 'create' && (
         <section className="ct-section">
           <form className="ct-card" onSubmit={(e) => void handleCreateControl(e)}>
-            <h2>Create Live Jira Security Control</h2>
-            <p className="ct-muted ct-small">
-              Define scope against your real Jira projects, preview matched issues, dry-run your
-              rule tree, and save.
-            </p>
+            <div className="ct-card-head">
+              <div>
+                <h2>
+                  {builderMode === 'jira'
+                    ? 'Create Live Jira Security Control'
+                    : 'Create Cross-System Change Control (C2)'}
+                </h2>
+                <p className="ct-muted ct-small">
+                  {builderMode === 'jira'
+                    ? 'Define scope against your real Jira projects, preview matched issues, dry-run your rule tree, and save.'
+                    : 'Evaluate Evidence Ledger code changes (imported or manual) against live Jira issue resolution with rules R09–R14.'}
+                </p>
+              </div>
+              <div className="ct-btn-row">
+                <button
+                  type="button"
+                  className={`ct-btn ${
+                    builderMode === 'jira' ? 'ct-btn-primary' : 'ct-btn-secondary'
+                  }`}
+                  onClick={() => switchBuilderMode('jira')}
+                >
+                  Live Jira Issues (C1)
+                </button>
+                <button
+                  type="button"
+                  className={`ct-btn ${
+                    builderMode === 'change' ? 'ct-btn-primary' : 'ct-btn-secondary'
+                  }`}
+                  onClick={() => switchBuilderMode('change')}
+                >
+                  Cross-System Changes (C2)
+                </button>
+              </div>
+            </div>
 
             <div className="ct-form-grid ct-mt-12">
               <label className="ct-field">
@@ -2593,7 +3156,11 @@ export function App(): React.ReactElement {
               </label>
 
               <label className="ct-field">
-                <span>Jira Project</span>
+                <span>
+                  {builderMode === 'jira'
+                    ? 'Jira Project'
+                    : 'Linked Jira Project (for remediation & context)'}
+                </span>
                 <select
                   value={builderProjectKey}
                   onChange={(e) => {
@@ -2626,64 +3193,110 @@ export function App(): React.ReactElement {
                 </select>
               </label>
 
-              <label className="ct-field">
-                <span>Population Filter — Priority (optional)</span>
-                <input
-                  type="text"
-                  value={builderPriorityFilter}
-                  onChange={(e) => setBuilderPriorityFilter(e.target.value)}
-                  placeholder="e.g. High or Critical (leave blank for all)"
-                />
-              </label>
+              {builderMode === 'jira' ? (
+                <>
+                  <label className="ct-field">
+                    <span>Population Filter — Priority (optional)</span>
+                    <input
+                      type="text"
+                      value={builderPriorityFilter}
+                      onChange={(e) => setBuilderPriorityFilter(e.target.value)}
+                      placeholder="e.g. High or Critical (leave blank for all)"
+                    />
+                  </label>
 
-              <label className="ct-field">
-                <span>Max Records Cap</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={2000}
-                  value={builderMaxRecords}
-                  onChange={(e) => setBuilderMaxRecords(Number(e.target.value))}
-                />
-              </label>
+                  <label className="ct-field">
+                    <span>Max Records Cap</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={2000}
+                      value={builderMaxRecords}
+                      onChange={(e) => setBuilderMaxRecords(Number(e.target.value))}
+                    />
+                  </label>
 
-              <label className="ct-field ct-field-full">
-                <span>Additional JQL Filter (optional)</span>
-                <input
-                  type="text"
-                  value={builderExtraJql}
-                  onChange={(e) => setBuilderExtraJql(e.target.value)}
-                  placeholder='e.g. labels = "security" AND statusCategory != Done'
-                />
-              </label>
+                  <label className="ct-field ct-field-full">
+                    <span>Additional JQL Filter (optional)</span>
+                    <input
+                      type="text"
+                      value={builderExtraJql}
+                      onChange={(e) => setBuilderExtraJql(e.target.value)}
+                      placeholder='e.g. labels = "security" AND statusCategory != Done'
+                    />
+                  </label>
 
-              {metadata && metadata.issueTypes.length > 0 && (
-                <div className="ct-field ct-field-full">
-                  <span>Filter by Issue Types (leave all unchecked to include all types)</span>
-                  <div className="ct-chip-row">
-                    {metadata.issueTypes.map((it) => {
-                      const checked = builderIssueTypes.includes(it.name);
-                      return (
-                        <label key={it.id} className="ct-check-chip">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => {
-                              if (e.target.checked) {
-                                setBuilderIssueTypes((prev) => [...prev, it.name]);
-                              } else {
-                                setBuilderIssueTypes((prev) =>
-                                  prev.filter((name) => name !== it.name)
-                                );
-                              }
-                            }}
-                          />
-                          <span>{it.name}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
+                  {metadata && metadata.issueTypes.length > 0 && (
+                    <div className="ct-field ct-field-full">
+                      <span>Filter by Issue Types (leave all unchecked to include all types)</span>
+                      <div className="ct-chip-row">
+                        {metadata.issueTypes.map((it) => {
+                          const checked = builderIssueTypes.includes(it.name);
+                          return (
+                            <label key={it.id} className="ct-check-chip">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setBuilderIssueTypes((prev) => [...prev, it.name]);
+                                  } else {
+                                    setBuilderIssueTypes((prev) =>
+                                      prev.filter((name) => name !== it.name)
+                                    );
+                                  }
+                                }}
+                              />
+                              <span>{it.name}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <label className="ct-field">
+                    <span>Target Repositories (comma-separated, optional)</span>
+                    <input
+                      type="text"
+                      value={builderRepos}
+                      onChange={(e) => setBuilderRepos(e.target.value)}
+                      placeholder="e.g. identity-service, billing-api"
+                    />
+                  </label>
+
+                  <label className="ct-field">
+                    <span>Sensitive Path Prefixes (comma-separated)</span>
+                    <input
+                      type="text"
+                      value={builderPathPatterns}
+                      onChange={(e) => setBuilderPathPatterns(e.target.value)}
+                      placeholder="e.g. auth/, identity/"
+                    />
+                  </label>
+
+                  <label className="ct-field">
+                    <span>Required Reviewer Group (R10 / R11)</span>
+                    <input
+                      type="text"
+                      value={builderReviewerGroup}
+                      onChange={(e) => setBuilderReviewerGroup(e.target.value)}
+                      placeholder="e.g. security-reviewers (leave blank for any)"
+                    />
+                  </label>
+
+                  <label className="ct-field">
+                    <span>Required Linked Jira Label (R09, optional)</span>
+                    <input
+                      type="text"
+                      value={builderRequiredJiraLabel}
+                      onChange={(e) => setBuilderRequiredJiraLabel(e.target.value)}
+                      placeholder="e.g. security-review (leave blank for any Jira issue)"
+                    />
+                  </label>
+                </>
               )}
 
               <label className="ct-field">
@@ -2706,7 +3319,11 @@ export function App(): React.ReactElement {
                   <input
                     type="number"
                     min={1}
-                    max={builderRules.length}
+                    max={
+                      builderMode === 'jira'
+                        ? builderRules.length
+                        : builderChangeRules.length
+                    }
                     value={builderGroupMin}
                     onChange={(e) => setBuilderGroupMin(Number(e.target.value))}
                   />
@@ -2727,30 +3344,44 @@ export function App(): React.ReactElement {
 
             {/* Declarative Rule Picker */}
             <div className="ct-mt-12">
-              <span className="ct-kpi-label">Declarative Rules</span>
+              <span className="ct-kpi-label">
+                {builderMode === 'jira'
+                  ? 'Declarative Jira Rules (R01–R06)'
+                  : 'Declarative Cross-System Change Rules (R09–R14)'}
+              </span>
               <div className="ct-rule-list ct-mt-8">
-                {builderRules.map((rule, idx) => (
-                  <label key={rule.id} className="ct-rule-row">
-                    <input
-                      type="checkbox"
-                      checked={rule.enabled}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        setBuilderRules((prev) =>
-                          prev.map((item, i) =>
-                            i === idx ? { ...item, enabled: checked } : item
-                          )
-                        );
-                      }}
-                    />
-                    <div className="ct-rule-info">
-                      <strong>{rule.label}</strong>
-                      <span className="ct-small ct-muted">
-                        ({rule.type} · {rule.severity})
-                      </span>
-                    </div>
-                  </label>
-                ))}
+                {(builderMode === 'jira' ? builderRules : builderChangeRules).map(
+                  (rule, idx) => (
+                    <label key={rule.id} className="ct-rule-row">
+                      <input
+                        type="checkbox"
+                        checked={rule.enabled}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          if (builderMode === 'jira') {
+                            setBuilderRules((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, enabled: checked } : item
+                              )
+                            );
+                          } else {
+                            setBuilderChangeRules((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, enabled: checked } : item
+                              )
+                            );
+                          }
+                        }}
+                      />
+                      <div className="ct-rule-info">
+                        <strong>{rule.label}</strong>
+                        <span className="ct-small ct-muted">
+                          ({rule.type} · {rule.severity})
+                        </span>
+                      </div>
+                    </label>
+                  )
+                )}
               </div>
             </div>
 
@@ -2761,35 +3392,45 @@ export function App(): React.ReactElement {
                 onChange={(e) => setBuilderAllowEmpty(e.target.checked)}
               />
               <span>
-                Allow empty population (if unchecked, 0 matching issues yields Insufficient
+                Allow empty population (if unchecked, 0 matching records yields Insufficient
                 Evidence)
               </span>
             </label>
 
             {/* Builder Actions */}
             <div className="ct-btn-row ct-mt-16">
-              <button
-                type="button"
-                className="ct-btn ct-btn-secondary"
-                disabled={builderBusy !== null}
-                onClick={() => void handlePreviewScope()}
-              >
-                {builderBusy === 'preview' ? 'Previewing...' : '1. Preview Live Scope'}
-              </button>
+              {builderMode === 'jira' && (
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary"
+                  disabled={builderBusy !== null}
+                  onClick={() => void handlePreviewScope()}
+                >
+                  {builderBusy === 'preview' ? 'Previewing...' : '1. Preview Live Scope'}
+                </button>
+              )}
               <button
                 type="button"
                 className="ct-btn ct-btn-secondary"
                 disabled={builderBusy !== null}
                 onClick={() => void handleDryRun()}
               >
-                {builderBusy === 'dryrun' ? 'Running Dry-Run...' : '2. Dry-Run Preview'}
+                {builderBusy === 'dryrun'
+                  ? 'Running Dry-Run...'
+                  : builderMode === 'jira'
+                    ? '2. Dry-Run Preview'
+                    : '1. Dry-Run Against Ledger + Live Jira'}
               </button>
               <button
                 type="submit"
                 className="ct-btn ct-btn-primary"
                 disabled={builderBusy !== null}
               >
-                {builderBusy === 'save' ? 'Saving...' : '3. Save & Evaluate Control'}
+                {builderBusy === 'save'
+                  ? 'Saving...'
+                  : builderMode === 'jira'
+                    ? '3. Save & Evaluate Control'
+                    : '2. Save & Evaluate Cross-System Control'}
               </button>
             </div>
           </form>
@@ -2853,7 +3494,501 @@ export function App(): React.ReactElement {
       )}
 
       {/* ================================================================== */}
-      {/* TAB 4: AUDIT TRAIL                                                 */}
+      {/* TAB 4: USER-OWNED EVIDENCE LEDGER (WP09 F11)                       */}
+      {/* ================================================================== */}
+      {activeTab === 'ledger' && (
+        <section className="ct-section">
+          {/* Ledger Summaries */}
+          <div className="ct-card">
+            <div className="ct-card-head">
+              <div>
+                <h2>User-Owned Evidence Ledger</h2>
+                <p className="ct-small ct-muted">
+                  Import PR / code change JSON bundles or enter records manually for cross-system
+                  C2 verification against live Jira issues. Imported and manual evidence caps
+                  control confidence at <strong>Moderate</strong> transparently.
+                </p>
+              </div>
+              <div className="ct-btn-row">
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary"
+                  onClick={() => void loadLedger(selectedLedgerFilter || undefined)}
+                >
+                  Refresh
+                </button>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-primary"
+                  onClick={() => openManualEditorForRecord()}
+                >
+                  + Add Manual PR / Change
+                </button>
+              </div>
+            </div>
+
+            {loadingLedger ? (
+              <p className="ct-muted">Loading evidence ledgers...</p>
+            ) : ledgers.length === 0 ? (
+              <p className="ct-muted ct-small">
+                No evidence ledgers yet. Import a JSON batch or add a manual change record below.
+              </p>
+            ) : (
+              <div className="ct-chip-row">
+                <button
+                  type="button"
+                  className={`ct-btn ct-btn-xs ${
+                    selectedLedgerFilter === '' ? 'ct-btn-primary' : 'ct-btn-secondary'
+                  }`}
+                  onClick={() => {
+                    setSelectedLedgerFilter('');
+                    void loadLedger();
+                  }}
+                >
+                  All Ledgers ({ledgers.reduce((s, l) => s + l.recordCount, 0)})
+                </button>
+                {ledgers.map((l) => (
+                  <div key={l.ledgerId} className="ct-ledger-chip">
+                    <button
+                      type="button"
+                      className={`ct-btn ct-btn-xs ${
+                        selectedLedgerFilter === l.ledgerId
+                          ? 'ct-btn-primary'
+                          : 'ct-btn-secondary'
+                      }`}
+                      onClick={() => {
+                        setSelectedLedgerFilter(l.ledgerId);
+                        void loadLedger(l.ledgerId);
+                      }}
+                    >
+                      {l.ledgerId} ({l.recordCount}) · {l.modes.join('/')}
+                    </button>
+                    {confirmDeleteLedgerId === l.ledgerId ? (
+                      <>
+                        <button
+                          type="button"
+                          className="ct-btn ct-btn-danger ct-btn-xs"
+                          disabled={ledgerBusy === 'delete'}
+                          onClick={() => void handleDeleteLedger(l.ledgerId)}
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          type="button"
+                          className="ct-btn-link"
+                          onClick={() => setConfirmDeleteLedgerId(null)}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="ct-btn-link"
+                        onClick={() => setConfirmDeleteLedgerId(l.ledgerId)}
+                      >
+                        Delete
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Manual PR / Change Editor Form */}
+          {showManualForm && (
+            <form
+              className="ct-card ct-plan-box"
+              onSubmit={(e) => void handleSaveManualRecord(e)}
+            >
+              <div className="ct-card-head">
+                <div>
+                  <h3>Manual PR / Change Evidence Editor</h3>
+                  <p className="ct-small ct-muted">
+                    Saving stamps <code>provenance.mode = manual</code> with your name and
+                    timestamp.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="ct-btn-link"
+                  onClick={() => setShowManualForm(false)}
+                >
+                  Close
+                </button>
+              </div>
+
+              <div className="ct-form-grid">
+                <label className="ct-field">
+                  <span>Ledger ID</span>
+                  <input
+                    type="text"
+                    required
+                    value={manualLedgerId}
+                    onChange={(e) => setManualLedgerId(e.target.value)}
+                    placeholder="auth-changes"
+                  />
+                </label>
+
+                <label className="ct-field">
+                  <span>Change / PR ID</span>
+                  <input
+                    type="text"
+                    required
+                    value={manualChangeId}
+                    onChange={(e) => setManualChangeId(e.target.value)}
+                    placeholder="PR-102"
+                  />
+                </label>
+
+                <label className="ct-field">
+                  <span>Repository</span>
+                  <input
+                    type="text"
+                    required
+                    value={manualRepo}
+                    onChange={(e) => setManualRepo(e.target.value)}
+                    placeholder="identity-service"
+                  />
+                </label>
+
+                <label className="ct-field">
+                  <span>Merged At (ISO-8601)</span>
+                  <input
+                    type="text"
+                    value={manualMergedAt}
+                    onChange={(e) => setManualMergedAt(e.target.value)}
+                    placeholder="2026-12-17T10:00:00Z"
+                  />
+                </label>
+
+                <label className="ct-field ct-field-full">
+                  <span>Change Title</span>
+                  <input
+                    type="text"
+                    required
+                    value={manualTitle}
+                    onChange={(e) => setManualTitle(e.target.value)}
+                    placeholder="e.g. Harden OAuth session cookie verification"
+                  />
+                </label>
+
+                <label className="ct-field">
+                  <span>Changed Paths (comma-separated)</span>
+                  <input
+                    type="text"
+                    value={manualPaths}
+                    onChange={(e) => setManualPaths(e.target.value)}
+                    placeholder="auth/login.ts, identity/token.ts"
+                  />
+                </label>
+
+                <label className="ct-field">
+                  <span>Linked Jira Issue Keys (comma-separated)</span>
+                  <input
+                    type="text"
+                    value={manualJiraKeys}
+                    onChange={(e) => setManualJiraKeys(e.target.value)}
+                    placeholder="KAN-1, KAN-2"
+                  />
+                </label>
+
+                <label className="ct-field">
+                  <span>Approval Evidence (Four-Outcome Fidelity)</span>
+                  <select
+                    value={manualApprovalMode}
+                    onChange={(e) =>
+                      setManualApprovalMode(e.target.value as ApprovalFormMode)
+                    }
+                  >
+                    <option value="approved">Approved by reviewer (pass / timing check)</option>
+                    <option value="none">Explicitly 0 approvals (fail R10)</option>
+                    <option value="omit">Approval evidence absent (unknown R10/R11)</option>
+                  </select>
+                </label>
+
+                <label className="ct-field">
+                  <span>CI Security Check Status</span>
+                  <select
+                    value={manualCheckMode}
+                    onChange={(e) => setManualCheckMode(e.target.value as CheckFormMode)}
+                  >
+                    <option value="pass">Passed</option>
+                    <option value="fail">Failed</option>
+                    <option value="pending">Pending (unknown)</option>
+                    <option value="omit">Absent (unknown)</option>
+                  </select>
+                </label>
+
+                {manualApprovalMode === 'approved' && (
+                  <>
+                    <label className="ct-field">
+                      <span>Reviewer Name</span>
+                      <input
+                        type="text"
+                        value={manualApprovalBy}
+                        onChange={(e) => setManualApprovalBy(e.target.value)}
+                        placeholder="priya-sec"
+                      />
+                    </label>
+                    <label className="ct-field">
+                      <span>Reviewer Group</span>
+                      <input
+                        type="text"
+                        value={manualApprovalGroup}
+                        onChange={(e) => setManualApprovalGroup(e.target.value)}
+                        placeholder="security-reviewers"
+                      />
+                    </label>
+                    <label className="ct-field">
+                      <span>Approved At (ISO-8601)</span>
+                      <input
+                        type="text"
+                        value={manualApprovalAt}
+                        onChange={(e) => setManualApprovalAt(e.target.value)}
+                        placeholder="2026-12-17T09:00:00Z"
+                      />
+                    </label>
+                  </>
+                )}
+
+                {manualCheckMode !== 'omit' && (
+                  <label className="ct-field">
+                    <span>CI Check Name</span>
+                    <input
+                      type="text"
+                      value={manualCheckName}
+                      onChange={(e) => setManualCheckName(e.target.value)}
+                      placeholder="ci-security"
+                    />
+                  </label>
+                )}
+
+                <label className="ct-field">
+                  <span>Referenced Exception ID (optional)</span>
+                  <input
+                    type="text"
+                    value={manualExceptionId}
+                    onChange={(e) => setManualExceptionId(e.target.value)}
+                    placeholder="EXC-..."
+                  />
+                </label>
+
+                <label className="ct-field">
+                  <span>Source URL (optional, https://...)</span>
+                  <input
+                    type="url"
+                    value={manualSourceUrl}
+                    onChange={(e) => setManualSourceUrl(e.target.value)}
+                    placeholder="https://bitbucket.org/org/repo/pull-requests/101"
+                  />
+                </label>
+              </div>
+
+              <div className="ct-btn-row ct-mt-12">
+                <button
+                  type="submit"
+                  className="ct-btn ct-btn-primary"
+                  disabled={ledgerBusy !== null}
+                >
+                  {ledgerBusy === 'manual' ? 'Saving...' : 'Save Manual Evidence Record'}
+                </button>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary"
+                  onClick={() => setShowManualForm(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* JSON Batch Importer */}
+          <form className="ct-card" onSubmit={(e) => void handleImportLedgerJson(e)}>
+            <div className="ct-card-head">
+              <div>
+                <h3>Import Evidence JSON Batch</h3>
+                <p className="ct-small ct-muted">
+                  Paste a JSON array of PR/change objects (or <code>{'{ "records": [...] }'}</code>
+                  ). Invalid batches are rejected atomically before writing.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="ct-btn ct-btn-secondary ct-btn-xs"
+                onClick={handleInsertExamplePrBatch}
+              >
+                Insert Editable Example JSON
+              </button>
+            </div>
+
+            <div className="ct-form-grid">
+              <label className="ct-field">
+                <span>Target Ledger ID</span>
+                <input
+                  type="text"
+                  required
+                  value={importLedgerId}
+                  onChange={(e) => setImportLedgerId(e.target.value)}
+                  placeholder="auth-changes"
+                />
+              </label>
+
+              <label className="ct-field ct-field-full">
+                <span>JSON Payload</span>
+                <textarea
+                  rows={7}
+                  value={importJsonText}
+                  onChange={(e) => setImportJsonText(e.target.value)}
+                  placeholder='[{"changeId":"PR-101","repository":"identity-service","title":"...","changedPaths":["auth/login.ts"],"linkedJiraKeys":["KAN-1"],"approvals":[]}]'
+                />
+              </label>
+            </div>
+
+            <div className="ct-btn-row ct-mt-12">
+              <button
+                type="submit"
+                className="ct-btn ct-btn-primary"
+                disabled={ledgerBusy !== null || !importJsonText.trim()}
+              >
+                {ledgerBusy === 'import' ? 'Importing...' : 'Validate & Import JSON'}
+              </button>
+            </div>
+          </form>
+
+          {/* Stored Ledger Records Table */}
+          <div className="ct-card">
+            <h3>
+              Stored Ledger Records ({ledgerRecords.length})
+              {selectedLedgerFilter ? ` — ${selectedLedgerFilter}` : ''}
+            </h3>
+            {ledgerRecords.length === 0 ? (
+              <p className="ct-muted ct-small">No records in this view yet.</p>
+            ) : (
+              <div className="ct-table-wrap">
+                <table className="ct-table">
+                  <thead>
+                    <tr>
+                      <th>Record</th>
+                      <th>Repository &amp; Paths</th>
+                      <th>Linked Jira Keys</th>
+                      <th>Approvals &amp; Checks</th>
+                      <th>Provenance</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ledgerRecords.map((env) => {
+                      const rec = env.record;
+                      return (
+                        <tr key={`${env.ledgerId}:${env.recordId}`}>
+                          <td>
+                            <div className="ct-bold">{env.recordId}</div>
+                            <div className="ct-small ct-muted">
+                              {rec.title ?? rec.subject ?? '—'}
+                            </div>
+                            <div className="ct-small ct-muted">Ledger: {env.ledgerId}</div>
+                          </td>
+                          <td className="ct-small">
+                            <div>
+                              <strong>{rec.repository ?? rec.recordType ?? '—'}</strong>
+                            </div>
+                            {rec.changedPaths && rec.changedPaths.length > 0 && (
+                              <div className="ct-muted">{rec.changedPaths.join(', ')}</div>
+                            )}
+                          </td>
+                          <td className="ct-small">
+                            {rec.linkedJiraKeys && rec.linkedJiraKeys.length > 0 ? (
+                              rec.linkedJiraKeys.join(', ')
+                            ) : (
+                              <span className="ct-text-fail">None</span>
+                            )}
+                          </td>
+                          <td className="ct-small">
+                            {rec.kind === 'change' ? (
+                              <>
+                                <div>
+                                  Approvals:{' '}
+                                  {rec.approvals === undefined ? (
+                                    <span className="ct-text-warn">Absent (unknown)</span>
+                                  ) : rec.approvals.length === 0 ? (
+                                    <span className="ct-text-fail">0 (fail)</span>
+                                  ) : (
+                                    rec.approvals
+                                      .map((a) => `${a.by}${a.group ? ` (${a.group})` : ''}`)
+                                      .join(', ')
+                                  )}
+                                </div>
+                                <div className="ct-muted">
+                                  Checks:{' '}
+                                  {rec.checks && rec.checks.length > 0
+                                    ? rec.checks.map((c) => `${c.name}:${c.status}`).join(', ')
+                                    : 'Absent (unknown)'}
+                                </div>
+                              </>
+                            ) : (
+                              <span>{rec.occurredAt ? formatDateTime(rec.occurredAt) : '—'}</span>
+                            )}
+                          </td>
+                          <td>
+                            <span
+                              className={`ct-pill ${
+                                rec.provenance.mode === 'manual'
+                                  ? 'ct-pill-warn'
+                                  : 'ct-pill-neutral'
+                              }`}
+                            >
+                              {rec.provenance.mode}
+                            </span>
+                            {rec.provenance.editedBy && (
+                              <div className="ct-small ct-muted ct-mt-4">
+                                By {rec.provenance.editedBy}
+                              </div>
+                            )}
+                            <div className="ct-small ct-muted">
+                              {formatDateTime(
+                                rec.provenance.lastEditedAt ?? rec.provenance.capturedAt
+                              )}
+                            </div>
+                          </td>
+                          <td>
+                            <div className="ct-btn-row">
+                              {rec.kind === 'change' && (
+                                <button
+                                  type="button"
+                                  className="ct-btn ct-btn-secondary ct-btn-xs"
+                                  onClick={() => openManualEditorForRecord(env)}
+                                >
+                                  Edit
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="ct-btn-link"
+                                disabled={ledgerBusy === 'delete'}
+                                onClick={() =>
+                                  void handleDeleteLedgerRecord(env.ledgerId, env.recordId)
+                                }
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* ================================================================== */}
+      {/* TAB 5: AUDIT TRAIL                                                 */}
       {/* ================================================================== */}
       {activeTab === 'audit' && (
         <section className="ct-section">
@@ -3256,6 +4391,15 @@ const APP_STYLES = `
     background: #F1F2F4;
     font-size: 12px;
     cursor: pointer;
+  }
+  .ct-ledger-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: #F7F8F9;
+    border: 1px solid #DFE1E6;
   }
   .ct-rule-list { display: flex; flex-direction: column; gap: 8px; }
   .ct-rule-row {
