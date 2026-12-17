@@ -26,6 +26,14 @@ import {
   type JiraScopePreviewResult,
 } from '../adapters/jira';
 import {
+  ConfluenceEvidenceService,
+  collectConfluenceEvidence,
+  createConfluenceCollector,
+  discoverConfluenceMetadata,
+  type ConfluenceMetadataBundle,
+  type PublishedConfluencePageResult,
+} from '../adapters/confluence';
+import {
   describeRuleNode,
   diffEvaluations,
   validateControl,
@@ -47,8 +55,13 @@ import type {
   TriageDecision,
 } from '../domain/types';
 import type { JiraClient, JiraProjectDto } from '../integrations/jiraClient';
+import type {
+  ConfluenceClient,
+  ConfluenceSpaceDto,
+} from '../integrations/confluenceClient';
 import { StorageError } from '../storage/keys';
 import type {
+  ConfluenceEvidencePageLink,
   ControlTraceRepositories,
   JobRecord,
   StaleMarkerRecord,
@@ -123,12 +136,13 @@ export interface ResolverDeps {
   siteBaseUrl?: string;
   repos: ControlTraceRepositories;
   jiraClient?: JiraClient;
+  confluenceClient?: ConfluenceClient;
   queue?: EvaluationQueueDispatcher;
   confluenceCollector?: ConfluenceCollectorFn;
   now?: ClockFn;
   pageSize?: number;
   maxPagesPerJob?: number;
-  /** Optional Confluence evidence publisher hook (wired in WP10). */
+  /** Optional Confluence evidence publisher hook (auto-derived from confluenceClient when omitted). */
   confluencePublisher?: ConfluenceEvidencePublisherFn;
   /** Optional write executor hook override for confirmed repair plans. */
   executeRepairPlan?: (
@@ -463,6 +477,19 @@ const DeleteLedgerInputSchema = z.object({
   ledgerId: SafeIdSchema,
 });
 
+const DiscoverConfluenceMetadataInputSchema = z
+  .object({
+    spaceKey: z.string().trim().min(1).max(255).optional(),
+  })
+  .default({});
+
+const PublishConfluenceEvidenceInputSchema = z.object({
+  controlId: SafeIdSchema,
+  evaluationId: SafeIdSchema.optional(),
+  spaceKey: z.string().trim().min(1).max(255).optional(),
+  note: z.string().trim().max(500).optional(),
+});
+
 // ============================================================================
 // 3. View-Model Output Types
 // ============================================================================
@@ -480,6 +507,9 @@ export interface WorkspaceContextData {
   jiraError?: string;
   projects: JiraProjectDto[];
   permissions: Record<string, boolean>;
+  confluenceConnected: boolean;
+  confluenceError?: string;
+  confluenceSpaces: ConfluenceSpaceDto[];
   controlCount: number;
   recentAuditCount: number;
 }
@@ -503,6 +533,7 @@ export interface ControlDetailData {
   history: StoredEvaluationRecord[];
   triage: Record<string, TriageDecision>;
   exceptions: ExceptionRecord[];
+  evidencePageLink: ConfluenceEvidencePageLink | null;
   staleMarker: StaleMarkerRecord | null;
   activeJob: JobRecord | null;
 }
@@ -678,12 +709,17 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
 
   function buildEvaluationService(deps: ResolverDeps) {
     const core = createCoreServices(deps.repos, deps.now);
+    const confluenceCollector =
+      deps.confluenceCollector ??
+      (deps.confluenceClient
+        ? createConfluenceCollector(deps.confluenceClient, deps.siteBaseUrl)
+        : undefined);
     const evaluations = new EvaluationService({
       repos: deps.repos,
       audit: core.audit,
       jiraClient: deps.jiraClient,
       queue: deps.queue,
-      confluenceCollector: deps.confluenceCollector,
+      confluenceCollector,
       siteBaseUrl: deps.siteBaseUrl,
       pageSize: deps.pageSize,
       maxPagesPerJob: deps.maxPagesPerJob,
@@ -694,12 +730,22 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
 
   function buildGovernance(deps: ResolverDeps) {
     const core = createCoreServices(deps.repos, deps.now);
+    const confluencePublisher =
+      deps.confluencePublisher ??
+      (deps.confluenceClient
+        ? new ConfluenceEvidenceService({
+            repos: deps.repos,
+            idempotency: core.idempotency,
+            client: deps.confluenceClient,
+            now: deps.now,
+          }).asRepairPlanPublisher()
+        : undefined);
     const governance = createGovernanceServices({
       repos: deps.repos,
       audit: core.audit,
       idempotency: core.idempotency,
       jiraClient: deps.jiraClient,
-      confluencePublisher: deps.confluencePublisher,
+      confluencePublisher,
       now: deps.now,
     });
     return { core, governance };
@@ -741,6 +787,9 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         let jiraError: string | undefined;
         let projects: JiraProjectDto[] = [];
         let permissions: Record<string, boolean> = {};
+        let confluenceConnected = false;
+        let confluenceError: string | undefined;
+        let confluenceSpaces: ConfluenceSpaceDto[] = [];
 
         if (deps.jiraClient) {
           try {
@@ -770,6 +819,27 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
           jiraError = 'Jira client is not configured.';
         }
 
+        if (deps.confluenceClient) {
+          try {
+            const spacePage = await deps.confluenceClient.listSpaces({
+              limit: 50,
+              status: 'current',
+            });
+            confluenceSpaces = spacePage.results;
+            confluenceConnected = true;
+          } catch (caught) {
+            const err = normalizeAdapterError(
+              caught,
+              'confluence',
+              'getWorkspaceContext'
+            );
+            confluenceConnected = false;
+            confluenceError = err.message;
+          }
+        } else {
+          confluenceError = 'Confluence client is not configured.';
+        }
+
         const [controls, recentAudit] = await Promise.all([
           deps.repos.controls.list(),
           deps.repos.audit.list({ limit: 50 }),
@@ -788,6 +858,9 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
           jiraError,
           projects,
           permissions,
+          confluenceConnected,
+          confluenceError,
+          confluenceSpaces,
           controlCount: controls.length,
           recentAuditCount: recentAudit.length,
         };
@@ -883,26 +956,34 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
           throw new ServiceNotFoundError(`Control "${input.controlId}" not found.`);
         }
 
+        const { governance } = buildGovernance(deps);
         const latestEvaluation = input.evaluationId
           ? await deps.repos.evaluations.getById(control.id, input.evaluationId)
           : await deps.repos.evaluations.getLatest(control.id);
 
-        const { governance } = buildGovernance(deps);
-
-        const [previousEvaluation, evidence, history, triage, exceptions, staleMarker, activeJob] =
-          await Promise.all([
-            latestEvaluation
-              ? deps.repos.evaluations.getPrevious(control.id, latestEvaluation.id)
-              : Promise.resolve(null),
-            latestEvaluation
-              ? deps.repos.evaluations.getEvidence(latestEvaluation.id)
-              : Promise.resolve([]),
-            deps.repos.evaluations.listHistory(control.id, input.historyLimit ?? 20),
-            deps.repos.triage.listMap(control.id),
-            governance.exceptions.list(control.id),
-            deps.repos.jobs.getStaleMarker(control.id),
-            getActiveJobForControl(deps.repos, control.id),
-          ]);
+        const [
+          previousEvaluation,
+          evidence,
+          history,
+          triage,
+          exceptions,
+          evidencePageLink,
+          staleMarker,
+          activeJob,
+        ] = await Promise.all([
+          latestEvaluation
+            ? deps.repos.evaluations.getPrevious(control.id, latestEvaluation.id)
+            : Promise.resolve(null),
+          latestEvaluation
+            ? deps.repos.evaluations.getEvidence(latestEvaluation.id)
+            : Promise.resolve([]),
+          deps.repos.evaluations.listHistory(control.id, input.historyLimit ?? 20),
+          deps.repos.triage.listMap(control.id),
+          governance.exceptions.list(control.id),
+          deps.repos.actions.getEvidencePageLink(control.id),
+          deps.repos.jobs.getStaleMarker(control.id),
+          getActiveJobForControl(deps.repos, control.id),
+        ]);
 
         const diff =
           previousEvaluation && latestEvaluation
@@ -919,6 +1000,7 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
           history,
           triage,
           exceptions,
+          evidencePageLink,
           staleMarker,
           activeJob,
         };
@@ -1068,6 +1150,25 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
                 evidence.push(...lookup.evidence);
               }
             }
+          }
+
+          if (
+            targetKinds.includes('confluence_page') &&
+            candidate.scope.confluence &&
+            deps.confluenceClient
+          ) {
+            const confCol = await collectConfluenceEvidence(deps.confluenceClient, {
+              scope: candidate.scope.confluence,
+              maxRecords:
+                parsed.maxPreviewRecords ?? Math.min(50, candidate.scope.maxRecords),
+              maxPagesPerSpace: 1,
+              capturedAt: nowIso,
+              siteBaseUrl: deps.siteBaseUrl,
+            });
+            evidence.push(...confCol.evidence);
+            collection.sources = [...(collection.sources ?? []), confCol.stats];
+            collection.errors = [...(collection.errors ?? []), ...confCol.errors];
+            if (confCol.truncated) collection.truncated = true;
           }
         }
 
@@ -1438,6 +1539,58 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         const { ledger } = buildLedger(deps);
         const actor = await resolveActorDisplayName(deps);
         return ledger.deleteLedger(parsed.ledgerId, actor);
+      }),
+
+    /**
+     * Discover accessible Confluence spaces and (optionally) recent pages in a
+     * space for policy-source linking and evidence report publishing (WP10).
+     */
+    discoverConfluenceMetadata: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<ConfluenceMetadataBundle>> =>
+      withContext(req, async (deps) => {
+        const parsed = DiscoverConfluenceMetadataInputSchema.parse(req?.payload ?? {});
+        if (!deps.confluenceClient) {
+          throw new AdapterError({
+            system: 'confluence',
+            kind: 'source_unavailable',
+            message: 'Confluence client is unavailable.',
+          });
+        }
+        return discoverConfluenceMetadata(deps.confluenceClient, parsed.spaceKey);
+      }),
+
+    /**
+     * Publish or update a dated Confluence Storage Format evidence page for a
+     * control's evaluation, strictly idempotent per evaluation run (F09).
+     */
+    publishConfluenceEvidence: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<PublishedConfluencePageResult>> =>
+      withContext(req, async (deps) => {
+        const parsed = PublishConfluenceEvidenceInputSchema.parse(req?.payload ?? {});
+        if (!deps.confluenceClient) {
+          throw new AdapterError({
+            system: 'confluence',
+            kind: 'source_unavailable',
+            message: 'Confluence client is unavailable.',
+          });
+        }
+        const core = createCoreServices(deps.repos, deps.now);
+        const actor = await resolveActorDisplayName(deps);
+        const publisher = new ConfluenceEvidenceService({
+          repos: deps.repos,
+          idempotency: core.idempotency,
+          client: deps.confluenceClient,
+          now: deps.now,
+        });
+        return publisher.publishForControl({
+          controlId: parsed.controlId,
+          evaluationId: parsed.evaluationId,
+          spaceKey: parsed.spaceKey,
+          actor,
+          note: parsed.note,
+        });
       }),
   };
 

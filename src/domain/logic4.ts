@@ -18,7 +18,7 @@ import type {
   Rule,
   RuleGroup,
   RuleNode,
-} from './types';
+} from './types.ts';
 
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
@@ -324,7 +324,12 @@ export function readEvidenceField(evidence: Evidence, field: string): unknown {
 
   if (evidence.kind === 'confluence_page') {
     const lower = trimmed.toLowerCase();
-    if (lower === 'owner' || lower === 'ownerlabel') {
+    if (lower === 'ownerlabel') {
+      if (evidence.ownerLabel) return evidence.ownerLabel;
+      const found = evidence.labels.find((l) => l.toLowerCase().startsWith('owner:'));
+      return found ? found.slice('owner:'.length).trim() : undefined;
+    }
+    if (lower === 'owner') {
       if (evidence.ownerLabel) return evidence.ownerLabel;
       const found = evidence.labels.find((l) => l.toLowerCase().startsWith('owner:'));
       return found ? found.slice('owner:'.length).trim() : evidence.ownerAccountId;

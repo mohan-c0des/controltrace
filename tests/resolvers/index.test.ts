@@ -38,6 +38,13 @@ import {
   type JiraTransportResponse,
   type RawJiraIssueDto,
 } from '../../src/integrations/jiraClient';
+import {
+  ConfluenceClient,
+  type ConfluencePageDto,
+  type ConfluenceTransport,
+  type ConfluenceTransportRequest,
+  type ConfluenceTransportResponse,
+} from '../../src/integrations/confluenceClient';
 
 const SITE_A = 'site-alpha-wp07';
 const SITE_B = 'site-beta-wp07';
@@ -134,6 +141,10 @@ function createResolverHarness(options: HarnessOptions = {}) {
   const getCurrentIssues = () => (options.getIssues ? options.getIssues() : issues);
   const createdIssues: { key: string; fields: Record<string, unknown> }[] = [];
   const createdLinks: { typeName: string; inward: string; outward: string }[] = [];
+  const confluencePages = new Map<string, ConfluencePageDto>();
+  let nextConfluencePageId = 9101;
+  let policyPage2Labels = ['security-policy'];
+  let policyPage2UpdatedAt = '2024-01-01T10:00:00.000Z';
 
   const transport: JiraTransport = {
     async request(req: JiraTransportRequest): Promise<JiraTransportResponse> {
@@ -276,12 +287,125 @@ function createResolverHarness(options: HarnessOptions = {}) {
     sleep: async () => {},
   });
 
+  const confluenceTransport: ConfluenceTransport = {
+    async request(
+      req: ConfluenceTransportRequest
+    ): Promise<ConfluenceTransportResponse> {
+      if (req.method === 'GET' && req.path.startsWith('/wiki/api/v2/spaces?')) {
+        return jsonResponse(200, {
+          results: [
+            {
+              id: '65827',
+              key: 'SD',
+              name: 'Security Documentation',
+              type: 'global',
+              status: 'current',
+            },
+          ],
+          _links: { base: `${SITE_URL}/wiki` },
+        });
+      }
+      if (
+        req.method === 'GET' &&
+        req.path.startsWith('/wiki/api/v2/spaces/65827/pages?')
+      ) {
+        return jsonResponse(200, {
+          results: [
+            {
+              id: '2001',
+              spaceId: '65827',
+              title: 'Vulnerability Management Policy',
+              status: 'current',
+              version: { number: 3, createdAt: '2026-12-01T10:00:00.000Z' },
+              _links: { webui: '/spaces/SD/pages/2001' },
+            },
+            {
+              id: '2002',
+              spaceId: '65827',
+              title: 'Access Control Policy',
+              status: 'current',
+              version: { number: 1, createdAt: policyPage2UpdatedAt },
+              _links: { webui: '/spaces/SD/pages/2002' },
+            },
+          ],
+          _links: { base: `${SITE_URL}/wiki` },
+        });
+      }
+      if (req.method === 'GET' && req.path.includes('/pages/2001/labels')) {
+        return jsonResponse(200, {
+          results: [{ name: 'security-policy' }, { name: 'owner:sec-ops' }],
+        });
+      }
+      if (req.method === 'GET' && req.path.includes('/pages/2002/labels')) {
+        return jsonResponse(200, {
+          results: policyPage2Labels.map((name) => ({ name })),
+        });
+      }
+      if (req.method === 'POST' && req.path === '/wiki/api/v2/pages') {
+        const body = req.body as {
+          spaceId: string;
+          title: string;
+          body: { value: string };
+        };
+        const id = String(nextConfluencePageId++);
+        const dto: ConfluencePageDto = {
+          id,
+          spaceId: body.spaceId,
+          title: body.title,
+          status: 'current',
+          version: { number: 1, createdAt: clock() },
+          body: { storage: { representation: 'storage', value: body.body.value } },
+          _links: { webui: `/spaces/SD/pages/${id}` },
+        };
+        confluencePages.set(id, dto);
+        return jsonResponse(200, dto);
+      }
+      if (req.method === 'GET' && req.path.startsWith('/wiki/api/v2/pages/')) {
+        const match = req.path.match(/\/wiki\/api\/v2\/pages\/(\d+)/);
+        const page = confluencePages.get(match?.[1] ?? '');
+        if (!page) return jsonResponse(404, { message: 'Page not found' });
+        return jsonResponse(200, page);
+      }
+      if (req.method === 'PUT' && req.path.startsWith('/wiki/api/v2/pages/')) {
+        const match = req.path.match(/\/wiki\/api\/v2\/pages\/(\d+)/);
+        const pageId = match?.[1] ?? '';
+        const existing = confluencePages.get(pageId);
+        if (!existing) return jsonResponse(404, { message: 'Page not found' });
+        const body = req.body as {
+          title: string;
+          version: { number: number };
+          body: { value: string };
+        };
+        const updated: ConfluencePageDto = {
+          ...existing,
+          title: body.title,
+          version: { number: body.version.number, createdAt: clock() },
+          body: { storage: { representation: 'storage', value: body.body.value } },
+        };
+        confluencePages.set(pageId, updated);
+        return jsonResponse(200, updated);
+      }
+      if (req.method === 'POST' && req.path.includes('/wiki/rest/api/content/')) {
+        return jsonResponse(200, { results: [] });
+      }
+      return jsonResponse(404, { message: `Unhandled confluence mock ${req.path}` });
+    },
+  };
+
+  const confluenceClient = new ConfluenceClient({
+    transport: confluenceTransport,
+    siteBaseUrl: SITE_URL,
+    maxRetries: 0,
+    sleep: async () => {},
+  });
+
   const getDeps = (context: ForgeResolverContext): ResolverDeps => ({
     siteId: context.cloudId!,
     actorAccountId: context.accountId ?? 'acc-mohan',
     siteBaseUrl: context.siteUrl ?? SITE_URL,
     repos: createRepositories(kvStore, context.cloudId!),
     jiraClient,
+    confluenceClient,
     queue,
     pageSize: options.pageSize ?? 50,
     now: clock,
@@ -305,8 +429,13 @@ function createResolverHarness(options: HarnessOptions = {}) {
     getDeps,
     createdIssues,
     createdLinks,
+    confluencePages,
     setIssues(next: RawJiraIssueDto[]) {
       issues = next;
+    },
+    fixPolicyPage2() {
+      policyPage2Labels = ['security-policy', 'owner:iam-lead'];
+      policyPage2UpdatedAt = '2026-12-11T09:00:00.000Z';
     },
   };
 }
@@ -714,7 +843,9 @@ test('resolvers enforce cloudId tenant isolation, redact secrets on error, degra
   assert.ok(registeredKeys.includes('upsertManualLedgerRecord'));
   assert.ok(registeredKeys.includes('deleteLedgerRecord'));
   assert.ok(registeredKeys.includes('deleteLedger'));
-  assert.equal(registeredKeys.length, 31);
+  assert.ok(registeredKeys.includes('discoverConfluenceMetadata'));
+  assert.ok(registeredKeys.includes('publishConfluenceEvidence'));
+  assert.equal(registeredKeys.length, 33);
 });
 
 // ============================================================================
@@ -1075,4 +1206,152 @@ test('WP09 resolvers import/edit/delete Evidence Ledger records and evaluate cro
   });
   assert.equal(delLedger.ok, true);
   if (delLedger.ok) assert.equal(delLedger.data.deletedCount, 1);
+});
+
+// ============================================================================
+// 8. WP10 Confluence Policy Evaluation (C3) & Evidence Page Publishing (F09)
+// ============================================================================
+
+test('WP10 resolvers discover Confluence metadata, evaluate C3 live, publish/update evidence pages idempotently, and hook into confirmRepairPlan', async () => {
+  const harness = createResolverHarness();
+  const ctx = makeContext(SITE_A, 'acc-mohan');
+
+  // 1. Workspace reports Confluence connected + spaces
+  const ws = await harness.resolvers.getWorkspaceContext({ context: ctx });
+  assert.equal(ws.ok, true);
+  if (!ws.ok) return;
+  assert.equal(ws.data.confluenceConnected, true);
+  assert.equal(ws.data.confluenceSpaces[0]?.key, 'SD');
+
+  // 2. Discover Confluence spaces & pages
+  const meta = await harness.resolvers.discoverConfluenceMetadata({
+    context: ctx,
+    payload: { spaceKey: 'SD' },
+  });
+  assert.equal(meta.ok, true);
+  if (!meta.ok) return;
+  assert.equal(meta.data.pages.length, 2);
+
+  // 3. Dry-run & create C3 Confluence policy control
+  const c3Payload = {
+    id: 'ctl_wp10_c3',
+    name: 'Security policies have named owners and annual review',
+    statement:
+      'Every Confluence page labeled security-policy in SD must have an owner:<name> label and be updated within 365 days.',
+    owner: 'sec-governance',
+    severity: 'high' as const,
+    reviewWindowDays: 30,
+    scope: {
+      confluence: { spaceKeys: ['SD'], labels: ['security-policy'] },
+      maxRecords: 200,
+    },
+    rules: {
+      op: 'all' as const,
+      children: [
+        {
+          id: 'r02_owner',
+          type: 'owner_required' as const,
+          label: 'Policy has owner label',
+          severity: 'high' as const,
+          appliesTo: 'confluence_page' as const,
+          params: { ownerField: 'ownerLabel' },
+        },
+        {
+          id: 'r07_fresh',
+          type: 'freshness' as const,
+          label: 'Policy updated within 365 days',
+          severity: 'medium' as const,
+          appliesTo: 'confluence_page' as const,
+          params: { dateField: 'lastUpdatedAt', maxAgeDays: 365 },
+        },
+      ],
+    },
+    allowEmptyPopulation: false,
+  };
+
+  const dryRun = await harness.resolvers.dryRunControl({
+    context: ctx,
+    payload: { control: c3Payload },
+  });
+  assert.equal(dryRun.ok, true);
+  if (dryRun.ok) {
+    assert.equal(dryRun.data.previewResult.state, 'degraded');
+    assert.equal(dryRun.data.previewResult.counts.passed, 1);
+    assert.equal(dryRun.data.previewResult.counts.failed, 1);
+  }
+
+  await harness.resolvers.createControl({ context: ctx, payload: c3Payload });
+  const eval1 = await harness.resolvers.runEvaluation({
+    context: ctx,
+    payload: { controlId: 'ctl_wp10_c3' },
+  });
+  assert.equal(eval1.ok, true);
+  if (!eval1.ok) return;
+  assert.equal(eval1.data.evaluation?.state, 'degraded');
+
+  // 4. Publish Confluence evidence report (create -> idempotent reuse)
+  const pub1 = await harness.resolvers.publishConfluenceEvidence({
+    context: ctx,
+    payload: { controlId: 'ctl_wp10_c3', spaceKey: 'SD', note: 'Baseline publish' },
+  });
+  assert.equal(pub1.ok, true);
+  if (!pub1.ok) return;
+  assert.equal(pub1.data.action, 'created');
+  assert.equal(pub1.data.link.pageId, '9101');
+  assert.equal(pub1.data.link.versionNumber, 1);
+
+  const pubDup = await harness.resolvers.publishConfluenceEvidence({
+    context: ctx,
+    payload: { controlId: 'ctl_wp10_c3', spaceKey: 'SD' },
+  });
+  assert.equal(pubDup.ok, true);
+  if (pubDup.ok) {
+    assert.equal(pubDup.data.action, 'reused');
+  }
+
+  // 5. Fix Confluence policy page -> Recheck -> Update evidence report via confirmRepairPlan!
+  harness.fixPolicyPage2();
+  const eval2 = await harness.resolvers.runEvaluation({
+    context: ctx,
+    payload: { controlId: 'ctl_wp10_c3' },
+  });
+  assert.equal(eval2.ok, true);
+  if (eval2.ok) {
+    assert.equal(eval2.data.evaluation?.state, 'ready_for_review');
+    assert.equal(eval2.data.diff?.resolved.length, 2);
+  }
+
+  const draft = await harness.resolvers.draftRepairPlan({
+    context: ctx,
+    payload: {
+      controlId: 'ctl_wp10_c3',
+      targetSpaceKey: 'SD',
+      includeConfluenceEvidencePage: true,
+    },
+  });
+  assert.equal(draft.ok, true);
+  if (!draft.ok) return;
+  const planId = (draft.data as { planId: string }).planId;
+
+  const confirmed = await harness.resolvers.confirmRepairPlan({
+    context: ctx,
+    payload: { planId, confirmed: true, confirmationNote: 'Publish updated evidence' },
+  });
+  assert.equal(confirmed.ok, true);
+  if (confirmed.ok) {
+    const out = confirmed.data as { overallStatus: string; completedCount: number };
+    assert.equal(out.overallStatus, 'completed');
+    assert.equal(out.completedCount, 1);
+  }
+
+  // Detail exposes the bound evidencePageLink at version 2
+  const detail = await harness.resolvers.getControlDetail({
+    context: ctx,
+    payload: { controlId: 'ctl_wp10_c3' },
+  });
+  assert.equal(detail.ok, true);
+  if (detail.ok) {
+    assert.equal(detail.data.evidencePageLink?.pageId, '9101');
+    assert.equal(detail.data.evidencePageLink?.versionNumber, 2);
+  }
 });

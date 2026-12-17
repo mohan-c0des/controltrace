@@ -1,11 +1,11 @@
 /**
- * ControlTrace v3 — Forge Runtime Entry Point (WP07C)
+ * ControlTrace v3 — Forge Runtime Entry Point (WP07C + WP10C)
  *
  * Bridges Atlassian Forge runtime primitives (`@forge/resolver`, `@forge/api`,
  * `@forge/kvs`, `@forge/events` v2) to our testable ControlTrace layers:
  * - `handler`: Interactive Custom UI resolver definitions using `api.asUser()`
- *   so Jira reads and writes respect user permissions and attribute audit logs
- *   to the acting human.
+ *   so Jira and Confluence reads/writes respect user permissions and attribute
+ *   audit logs to the acting human.
  * - `queueHandler`: Background `@forge/events` v2 async queue consumer for
  *   multi-page chunked evaluations (`controltrace-jobs`).
  */
@@ -21,6 +21,12 @@ import {
   type AssumeTrustedRouteFn,
   type ForgeJiraApiLike,
 } from './integrations/jiraClient';
+import {
+  ConfluenceClient,
+  createForgeConfluenceTransport,
+  type AssumeTrustedConfluenceRouteFn,
+  type ForgeConfluenceApiLike,
+} from './integrations/confluenceClient';
 import {
   createForgeKvStore,
   type ForgeKvsLike,
@@ -52,6 +58,12 @@ const jiraTransport = createForgeJiraTransport({
   authMode: 'asUser',
 });
 
+const confluenceTransport = createForgeConfluenceTransport({
+  api: api as unknown as ForgeConfluenceApiLike,
+  assumeTrustedRoute: assumeTrustedRoute as unknown as AssumeTrustedConfluenceRouteFn,
+  authMode: 'asUser',
+});
+
 /**
  * Build tenant-scoped resolver dependencies from the verified Forge context.
  */
@@ -70,6 +82,10 @@ function createForgeResolverDeps(context: ForgeResolverContext): ResolverDeps {
     repos: createRepositories(kvStore, siteId),
     jiraClient: new JiraClient({
       transport: jiraTransport,
+      siteBaseUrl,
+    }),
+    confluenceClient: new ConfluenceClient({
+      transport: confluenceTransport,
       siteBaseUrl,
     }),
     queue: queueDispatcher,

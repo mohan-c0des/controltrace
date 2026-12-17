@@ -1,19 +1,23 @@
 /**
- * ControlTrace v3 — Live Jira Project Page Custom UI (WP07C / Gate B)
+ * ControlTrace v3 — Live Jira Project Page Custom UI (WP07–WP10)
  *
  * Connects directly to the tenant-scoped Forge backend resolvers in
  * `src/resolvers/index.ts` via `@forge/bridge`.
  *
  * Views:
- * 1. Overview       — Control assurance summary, separate State / Confidence /
- *                     Priority badges, stale markers, and live Run / Recheck.
- * 2. Control Detail — Plain-language rule tree, scope & permission note,
- *                     before/after Recheck Diff, findings with clickable Jira
- *                     citations, normalized evidence table, history, and live
- *                     Rovo/MCP read-only tool parity verification.
- * 3. Create Control — Live Jira metadata discovery, Scope Preview (F02),
- *                     non-persisted Dry-Run Preview (F03), and rule builder.
- * 4. Audit Trail    — Monthly-partitioned append-only event log & JSON export.
+ * 1. Overview        — Control assurance summary, separate State / Confidence /
+ *                      Priority badges, stale markers, and live Run / Recheck.
+ * 2. Control Detail  — Plain-language rule tree, scope & permission note,
+ *                      before/after Recheck Diff, inline Finding Triage (F07),
+ *                      Exception Lifecycle (F13), Two-Step Confirmed Jira &
+ *                      Confluence Remediation (F08), standalone Confluence
+ *                      Evidence Report publishing (F09), evidence table, and
+ *                      live Rovo/MCP read-only tool parity verification.
+ * 3. Create Control  — Live Jira (C1), Cross-System Change (C2), and Live
+ *                      Confluence Policy (C3) builders with Scope Preview (F02)
+ *                      and non-persisted Dry-Run Preview (F03).
+ * 4. Evidence Ledger — User-owned JSON batch import & manual PR/change editor (F11).
+ * 5. Audit Trail     — Monthly-partitioned append-only event log & JSON export.
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
@@ -77,6 +81,31 @@ interface JiraFieldMeta {
   custom: boolean;
 }
 
+interface ConfluenceSpace {
+  id: string;
+  key: string;
+  name: string;
+  type?: string;
+  status?: string;
+}
+
+interface ConfluenceEvidencePageLink {
+  controlId: string;
+  pageId: string;
+  spaceId: string;
+  spaceKey: string;
+  title: string;
+  url: string;
+  versionNumber: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface PublishedConfluencePageResult {
+  action: 'created' | 'updated' | 'reused';
+  link: ConfluenceEvidencePageLink;
+}
+
 interface WorkspaceContextData {
   siteId: string;
   siteBaseUrl?: string;
@@ -87,6 +116,9 @@ interface WorkspaceContextData {
   jiraError?: string;
   projects: JiraProject[];
   permissions: Record<string, boolean>;
+  confluenceConnected: boolean;
+  confluenceError?: string;
+  confluenceSpaces: ConfluenceSpace[];
   controlCount: number;
   recentAuditCount: number;
 }
@@ -197,6 +229,10 @@ interface Control {
       from?: string;
       to?: string;
     };
+    confluence?: {
+      spaceKeys: string[];
+      labels?: string[];
+    };
     populationFilter?: { field: string; op: string; value?: unknown }[];
     maxRecords: number;
   };
@@ -246,6 +282,12 @@ interface EvidenceRecord {
   assignee?: string;
   dueDate?: string;
   title?: string;
+  pageId?: string;
+  spaceKey?: string;
+  labels?: string[];
+  ownerLabel?: string;
+  lastUpdatedAt?: string;
+  versionNumber?: number;
   repository?: string;
   changeId?: string;
   changedPaths?: string[];
@@ -409,6 +451,7 @@ interface ControlDetailData {
   history: StoredHistoryItem[];
   triage: Record<string, TriageDecision>;
   exceptions: ExceptionRecord[];
+  evidencePageLink: ConfluenceEvidencePageLink | null;
   staleMarker: StaleMarkerRecord | null;
   activeJob: JobRecord | null;
 }
@@ -466,7 +509,7 @@ interface JobStatusData {
 }
 
 type ActiveTab = 'overview' | 'detail' | 'create' | 'ledger' | 'audit';
-type BuilderMode = 'jira' | 'change';
+type BuilderMode = 'jira' | 'change' | 'confluence';
 type ApprovalFormMode = 'omit' | 'none' | 'approved';
 type CheckFormMode = 'omit' | 'pass' | 'fail' | 'pending';
 
@@ -574,6 +617,7 @@ interface BuilderRuleDraft {
     | 'link_required'
     | 'due_date_met'
     | 'within_sla_days'
+    | 'freshness'
     | 'status_allowed'
     | 'linked_issue_required'
     | 'reviewer_approval'
@@ -684,6 +728,27 @@ function defaultChangeRuleDrafts(): BuilderRuleDraft[] {
   ];
 }
 
+function defaultConfluenceRuleDrafts(): BuilderRuleDraft[] {
+  return [
+    {
+      enabled: true,
+      id: 'r02_policy_owner',
+      type: 'owner_required',
+      label: 'Policy page has an owner:<name> label',
+      severity: 'high',
+      params: { ownerField: 'ownerLabel' },
+    },
+    {
+      enabled: true,
+      id: 'r07_policy_fresh',
+      type: 'freshness',
+      label: 'Policy page updated within review window',
+      severity: 'medium',
+      params: { dateField: 'lastUpdatedAt', maxAgeDays: 365 },
+    },
+  ];
+}
+
 // ============================================================================
 // 4. Main App Component
 // ============================================================================
@@ -732,6 +797,7 @@ export function App(): React.ReactElement {
   // WP08 Two-Step Confirmed Remediation state (F08)
   const [showRepairStudio, setShowRepairStudio] = useState(false);
   const [repairProjectKey, setRepairProjectKey] = useState('');
+  const [repairSpaceKey, setRepairSpaceKey] = useState('');
   const [repairDueDate, setRepairDueDate] = useState(() => defaultFutureDate(14));
   const [repairIncludeConfluence, setRepairIncludeConfluence] = useState(false);
   const [draftPlan, setDraftPlan] = useState<DraftRepairPlanData | null>(null);
@@ -739,6 +805,11 @@ export function App(): React.ReactElement {
   const [confirmationNote, setConfirmationNote] = useState('');
   const [confirmResult, setConfirmResult] = useState<ConfirmRepairPlanData | null>(null);
   const [repairBusy, setRepairBusy] = useState<'draft' | 'confirm' | null>(null);
+
+  // WP10 Standalone Confluence Evidence Report Publisher state (F09)
+  const [publishSpaceKey, setPublishSpaceKey] = useState('');
+  const [publishNote, setPublishNote] = useState('');
+  const [publishingConfluence, setPublishingConfluence] = useState(false);
 
   // Builder state
   const [metadata, setMetadata] = useState<JiraMetadataBundle | null>(null);
@@ -763,6 +834,11 @@ export function App(): React.ReactElement {
   const [builderRules, setBuilderRules] = useState<BuilderRuleDraft[]>(defaultRuleDrafts);
   const [builderChangeRules, setBuilderChangeRules] =
     useState<BuilderRuleDraft[]>(defaultChangeRuleDrafts);
+  const [builderConfluenceRules, setBuilderConfluenceRules] =
+    useState<BuilderRuleDraft[]>(defaultConfluenceRuleDrafts);
+  const [builderConfluenceSpaceKey, setBuilderConfluenceSpaceKey] = useState('');
+  const [builderConfluenceLabels, setBuilderConfluenceLabels] = useState('security-policy');
+  const [builderPolicyMaxAgeDays, setBuilderPolicyMaxAgeDays] = useState(365);
   const [builderRepos, setBuilderRepos] = useState('identity-service');
   const [builderPathPatterns, setBuilderPathPatterns] = useState('auth/, identity/');
   const [builderReviewerGroup, setBuilderReviewerGroup] = useState('security-reviewers');
@@ -787,7 +863,9 @@ export function App(): React.ReactElement {
   const [manualTitle, setManualTitle] = useState('');
   const [manualPaths, setManualPaths] = useState('auth/login.ts');
   const [manualJiraKeys, setManualJiraKeys] = useState('');
-  const [manualMergedAt, setManualMergedAt] = useState(() => new Date().toISOString().slice(0, 19) + 'Z');
+  const [manualMergedAt, setManualMergedAt] = useState(
+    () => new Date().toISOString().slice(0, 19) + 'Z'
+  );
   const [manualExceptionId, setManualExceptionId] = useState('');
   const [manualSourceUrl, setManualSourceUrl] = useState('');
   const [manualApprovalMode, setManualApprovalMode] = useState<ApprovalFormMode>('approved');
@@ -817,29 +895,39 @@ export function App(): React.ReactElement {
     }
   }, []);
 
-  const loadControlDetail = useCallback(async (controlId: string) => {
-    setLoadingDetail(true);
-    setToolParityJson(null);
-    const res = await callResolver<ControlDetailData>('getControlDetail', {
-      controlId,
-      historyLimit: 20,
-    });
-    setLoadingDetail(false);
-    if (res.ok) {
-      setControlDetail(res.data);
-      const defaultProj =
-        res.data.control.scope.jira?.projects[0] ||
-        workspace?.extensionProjectKey ||
-        workspace?.projects[0]?.key ||
-        '';
-      setRepairProjectKey((prev) => prev || defaultProj);
-      if (res.data.activeJob) {
-        setActiveJob(res.data.activeJob);
+  const loadControlDetail = useCallback(
+    async (controlId: string) => {
+      setLoadingDetail(true);
+      setToolParityJson(null);
+      const res = await callResolver<ControlDetailData>('getControlDetail', {
+        controlId,
+        historyLimit: 20,
+      });
+      setLoadingDetail(false);
+      if (res.ok) {
+        setControlDetail(res.data);
+        const defaultProj =
+          res.data.control.scope.jira?.projects[0] ||
+          workspace?.extensionProjectKey ||
+          workspace?.projects[0]?.key ||
+          '';
+        setRepairProjectKey((prev) => prev || defaultProj);
+        const defaultSpace =
+          res.data.evidencePageLink?.spaceKey ||
+          res.data.control.scope.confluence?.spaceKeys[0] ||
+          workspace?.confluenceSpaces[0]?.key ||
+          '';
+        setPublishSpaceKey(defaultSpace);
+        setRepairSpaceKey((prev) => prev || defaultSpace);
+        if (res.data.activeJob) {
+          setActiveJob(res.data.activeJob);
+        }
+      } else {
+        setBanner({ tone: 'error', text: `Could not load control detail: ${res.error.message}` });
       }
-    } else {
-      setBanner({ tone: 'error', text: `Could not load control detail: ${res.error.message}` });
-    }
-  }, [workspace?.extensionProjectKey, workspace?.projects]);
+    },
+    [workspace?.confluenceSpaces, workspace?.extensionProjectKey, workspace?.projects]
+  );
 
   const loadAudit = useCallback(async (controlId?: string) => {
     const payload: Record<string, unknown> = { limit: 100 };
@@ -894,7 +982,11 @@ export function App(): React.ReactElement {
       setWorkspace(wsRes.data);
       const defaultProj =
         wsRes.data.extensionProjectKey || wsRes.data.projects[0]?.key || '';
+      const defaultSpace = wsRes.data.confluenceSpaces[0]?.key || '';
       setBuilderProjectKey((prev) => prev || defaultProj);
+      setBuilderConfluenceSpaceKey((prev) => prev || defaultSpace);
+      setPublishSpaceKey((prev) => prev || defaultSpace);
+      setRepairSpaceKey((prev) => prev || defaultSpace);
       setBuilderOwner((prev) => prev || wsRes.data.actor.displayName);
       if (wsRes.data.jiraConnected && defaultProj) {
         void loadProjectMetadata(defaultProj);
@@ -976,7 +1068,7 @@ export function App(): React.ReactElement {
 
   const handleRunEvaluation = async (controlId: string) => {
     setBusyControlId(controlId);
-    setBanner({ tone: 'info', text: 'Running live Jira evaluation...' });
+    setBanner({ tone: 'info', text: 'Running live evaluation...' });
 
     const res = await callResolver<StartEvaluationResponse>('runEvaluation', {
       controlId,
@@ -1027,7 +1119,10 @@ export function App(): React.ReactElement {
     const res = await callResolver<JobRecord>('cancelEvaluation', { jobId });
     if (res.ok) {
       setActiveJob(res.data);
-      setBanner({ tone: 'warning', text: 'Cancellation requested. Waiting for current step to stop...' });
+      setBanner({
+        tone: 'warning',
+        text: 'Cancellation requested. Waiting for current step to stop...',
+      });
     } else {
       setBanner({ tone: 'error', text: `Cancel failed: ${res.error.message}` });
     }
@@ -1212,7 +1307,10 @@ export function App(): React.ReactElement {
     const payload =
       action === 'approve'
         ? { exceptionId, note: 'Approved via ControlTrace UI' }
-        : { exceptionId, reason: `${action === 'reject' ? 'Rejected' : 'Closed'} via ControlTrace UI` };
+        : {
+            exceptionId,
+            reason: `${action === 'reject' ? 'Rejected' : 'Closed'} via ControlTrace UI`,
+          };
 
     const res = await callResolver<ExceptionRecord>(resolverName, payload);
     setExBusyId(null);
@@ -1243,6 +1341,9 @@ export function App(): React.ReactElement {
     if (repairProjectKey.trim()) {
       payload.targetProjectKey = repairProjectKey.trim().toUpperCase();
     }
+    if (repairIncludeConfluence && repairSpaceKey.trim()) {
+      payload.targetSpaceKey = repairSpaceKey.trim();
+    }
     if (repairDueDate.trim()) {
       payload.dueDate = repairDueDate.trim();
     }
@@ -1258,7 +1359,7 @@ export function App(): React.ReactElement {
     setDraftPlan(res.data);
     setBanner({
       tone: 'info',
-      text: `Draft plan ${res.data.planId} generated (${res.data.actions.length} planned action(s)). No Jira writes have been made yet.`,
+      text: `Draft plan ${res.data.planId} generated (${res.data.actions.length} planned action(s)). No external writes have been made yet.`,
     });
   };
 
@@ -1291,6 +1392,48 @@ export function App(): React.ReactElement {
     if (controlDetail) {
       await loadControlDetail(controlDetail.control.id);
     }
+  };
+
+  // --------------------------------------------------------------------------
+  // WP10 Confluence Evidence Report Publishing Handler (F09)
+  // --------------------------------------------------------------------------
+
+  const handlePublishConfluenceEvidence = async () => {
+    if (!controlDetail || !controlDetail.latestEvaluation) return;
+    setPublishingConfluence(true);
+    const payload: Record<string, unknown> = {
+      controlId: controlDetail.control.id,
+      evaluationId: controlDetail.latestEvaluation.id,
+    };
+    if (publishSpaceKey.trim()) payload.spaceKey = publishSpaceKey.trim();
+    if (publishNote.trim()) payload.note = publishNote.trim();
+
+    const res = await callResolver<PublishedConfluencePageResult>(
+      'publishConfluenceEvidence',
+      payload
+    );
+    setPublishingConfluence(false);
+
+    if (!res.ok) {
+      setBanner({
+        tone: 'error',
+        text: `Confluence publish failed: ${res.error.message}`,
+      });
+      return;
+    }
+
+    setPublishNote('');
+    const actionLabel =
+      res.data.action === 'created'
+        ? 'Created Confluence evidence report'
+        : res.data.action === 'updated'
+          ? 'Updated Confluence evidence report'
+          : 'Already published for this evaluation (idempotent reuse)';
+    setBanner({
+      tone: 'success',
+      text: `${actionLabel}: "${res.data.link.title}" (v${res.data.link.versionNumber}, space ${res.data.link.spaceKey}).`,
+    });
+    await loadControlDetail(controlDetail.control.id);
   };
 
   // --------------------------------------------------------------------------
@@ -1418,7 +1561,12 @@ export function App(): React.ReactElement {
 
   const handleSaveManualRecord = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!manualLedgerId.trim() || !manualChangeId.trim() || !manualRepo.trim() || !manualTitle.trim()) {
+    if (
+      !manualLedgerId.trim() ||
+      !manualChangeId.trim() ||
+      !manualRepo.trim() ||
+      !manualTitle.trim()
+    ) {
       setBanner({
         tone: 'warning',
         text: 'Ledger ID, Change ID, Repository, and Title are required.',
@@ -1537,6 +1685,12 @@ export function App(): React.ReactElement {
         'Every sensitive auth code change in the Evidence Ledger must link to a live Jira issue, have pre-merge approval from security-reviewers, and pass required CI checks.'
       );
       setBuilderSeverity('critical');
+    } else if (nextMode === 'confluence') {
+      setBuilderName('Security policies have named owners and annual review');
+      setBuilderStatement(
+        'Every Confluence policy page in scope must have an owner:<name> label and be reviewed within the configured freshness window.'
+      );
+      setBuilderSeverity('high');
     } else {
       setBuilderName('Critical security issues are owned and scheduled');
       setBuilderStatement(
@@ -1547,6 +1701,51 @@ export function App(): React.ReactElement {
   };
 
   const buildCandidatePayload = () => {
+    if (builderMode === 'confluence') {
+      const labels = builderConfluenceLabels
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const activeConfluenceRules = builderConfluenceRules
+        .filter((r) => r.enabled)
+        .map((r) => {
+          const params: Record<string, string | number | boolean | string[]> = { ...r.params };
+          if (r.type === 'freshness') {
+            params.maxAgeDays = Math.max(1, Number(builderPolicyMaxAgeDays) || 365);
+          }
+          return {
+            id: r.id,
+            type: r.type,
+            label: r.label,
+            severity: r.severity,
+            appliesTo: 'confluence_page' as const,
+            params,
+          };
+        });
+
+      return {
+        name: builderName.trim(),
+        statement: builderStatement.trim(),
+        owner: builderOwner.trim() || undefined,
+        severity: builderSeverity,
+        reviewWindowDays: Math.max(0, Number(builderWindowDays) || 30),
+        scope: {
+          confluence: {
+            spaceKeys: builderConfluenceSpaceKey ? [builderConfluenceSpaceKey] : [],
+            labels: labels.length > 0 ? labels : undefined,
+          },
+          maxRecords: Math.max(1, Math.min(2000, Number(builderMaxRecords) || 200)),
+        },
+        rules: {
+          op: builderGroupOp,
+          min: builderGroupOp === 'at_least' ? Math.max(1, builderGroupMin) : undefined,
+          children: activeConfluenceRules,
+        },
+        allowEmptyPopulation: builderAllowEmpty,
+      };
+    }
+
     if (builderMode === 'change') {
       const repos = builderRepos
         .split(',')
@@ -1700,6 +1899,10 @@ export function App(): React.ReactElement {
       setBanner({ tone: 'warning', text: 'Select a Jira project first.' });
       return;
     }
+    if (builderMode === 'confluence' && !builderConfluenceSpaceKey) {
+      setBanner({ tone: 'warning', text: 'Select a Confluence space first.' });
+      return;
+    }
     if (candidate.rules.children.length === 0) {
       setBanner({ tone: 'warning', text: 'Enable at least one rule before saving.' });
       return;
@@ -1715,7 +1918,7 @@ export function App(): React.ReactElement {
     if (res.ok) {
       setBanner({
         tone: 'success',
-        text: `Control "${res.data.control.name}" saved (v${res.data.control.version}). Running initial live Jira evaluation...`,
+        text: `Control "${res.data.control.name}" saved (v${res.data.control.version}). Running initial live evaluation...`,
       });
       await loadOverview();
       setSelectedControlId(res.data.control.id);
@@ -1798,6 +2001,18 @@ export function App(): React.ReactElement {
                 className={`ct-pill ${workspace.jiraConnected ? 'ct-pill-pass' : 'ct-pill-fail'}`}
               >
                 {workspace.jiraConnected ? 'Live Jira Connected' : 'Jira Restricted'}
+              </span>
+              <span
+                className={`ct-pill ${
+                  workspace.confluenceConnected ? 'ct-pill-pass' : 'ct-pill-warn'
+                }`}
+                title={workspace.confluenceError || 'Confluence Cloud REST v2 ready'}
+              >
+                {workspace.confluenceConnected
+                  ? `Confluence Connected (${workspace.confluenceSpaces.length} space${
+                      workspace.confluenceSpaces.length === 1 ? '' : 's'
+                    })`
+                  : 'Confluence Unavailable'}
               </span>
               <span className="ct-pill ct-pill-neutral">
                 User: {workspace.actor.displayName}
@@ -2277,15 +2492,15 @@ export function App(): React.ReactElement {
                 </div>
               )}
 
-              {/* Two-Step Confirmed Remediation Studio (WP08 F08) */}
+              {/* Two-Step Confirmed Remediation Studio (WP08 F08 + WP10 Confluence) */}
               {showRepairStudio && controlDetail.latestEvaluation && (
                 <div className="ct-card ct-plan-box">
                   <div className="ct-card-head">
                     <div>
                       <h3>Two-Step Confirmed Remediation Plan (Preview → Confirm)</h3>
                       <p className="ct-small ct-muted">
-                        Step 1 drafts a minimal root-cause plan without modifying Jira. Step 2
-                        creates and links real Jira tasks idempotently only after explicit human
+                        Step 1 drafts a minimal root-cause plan without modifying Jira or
+                        Confluence. Step 2 executes idempotently only after explicit human
                         confirmation.
                       </p>
                     </div>
@@ -2330,6 +2545,26 @@ export function App(): React.ReactElement {
                         }}
                       />
                     </label>
+
+                    {repairIncludeConfluence && (
+                      <label className="ct-field">
+                        <span>Target Confluence Space</span>
+                        <select
+                          value={repairSpaceKey}
+                          onChange={(e) => {
+                            setRepairSpaceKey(e.target.value);
+                            setDraftPlan(null);
+                          }}
+                        >
+                          <option value="">Auto-select first accessible space</option>
+                          {(workspace?.confluenceSpaces ?? []).map((sp) => (
+                            <option key={sp.id} value={sp.key}>
+                              {sp.key} — {sp.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
                   </div>
 
                   <label className="ct-check-inline ct-mt-8">
@@ -2342,7 +2577,7 @@ export function App(): React.ReactElement {
                       }}
                     />
                     <span className="ct-small">
-                      Include Confluence evidence page action (activates in WP10)
+                      Include dated Confluence evidence report page in this plan
                     </span>
                   </label>
 
@@ -2350,7 +2585,10 @@ export function App(): React.ReactElement {
                     <button
                       type="button"
                       className="ct-btn ct-btn-primary"
-                      disabled={repairBusy !== null || !repairProjectKey}
+                      disabled={
+                        repairBusy !== null ||
+                        (!repairProjectKey && !repairIncludeConfluence)
+                      }
                       onClick={() => void handleDraftRepairPlan()}
                     >
                       {repairBusy === 'draft'
@@ -2396,6 +2634,9 @@ export function App(): React.ReactElement {
                                   {act.targetProjectKey && (
                                     <span>Project: <strong>{act.targetProjectKey}</strong> · </span>
                                   )}
+                                  {act.targetSpaceKey && (
+                                    <span>Space: <strong>{act.targetSpaceKey}</strong> · </span>
+                                  )}
                                   Affected records: {act.affectedRecordIds.join(', ') || 'None'} ·{' '}
                                   Idempotency key: <code>{act.idemKey.slice(0, 12)}</code>
                                 </div>
@@ -2404,7 +2645,7 @@ export function App(): React.ReactElement {
                           </div>
 
                           <label className="ct-field ct-mt-12">
-                            <span>Confirmation Note (recorded in Jira description &amp; audit log)</span>
+                            <span>Confirmation Note (recorded in description &amp; audit log)</span>
                             <input
                               type="text"
                               value={confirmationNote}
@@ -2420,8 +2661,8 @@ export function App(): React.ReactElement {
                               onChange={(e) => setConfirmChecked(e.target.checked)}
                             />
                             <strong>
-                              I confirm executing {draftPlan.actions.length} planned action(s) in
-                              Jira as {workspace?.actor.displayName ?? 'current user'}
+                              I confirm executing {draftPlan.actions.length} planned action(s) as{' '}
+                              {workspace?.actor.displayName ?? 'current user'}
                             </strong>
                           </label>
 
@@ -2433,8 +2674,8 @@ export function App(): React.ReactElement {
                               onClick={() => void handleConfirmRepairPlan()}
                             >
                               {repairBusy === 'confirm'
-                                ? 'Executing in Jira...'
-                                : 'Step 2: Confirm & Execute in Jira'}
+                                ? 'Executing Plan...'
+                                : 'Step 2: Confirm & Execute'}
                             </button>
                           </div>
                         </>
@@ -2530,6 +2771,97 @@ export function App(): React.ReactElement {
                             ))}
                           </tbody>
                         </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Confluence Evidence Report Publisher (WP10 F09) */}
+              {controlDetail.latestEvaluation && (
+                <div className="ct-card">
+                  <div className="ct-card-head">
+                    <div>
+                      <h3>Confluence Evidence Report (F09)</h3>
+                      <p className="ct-small ct-muted">
+                        Publish an audit-ready Confluence page with assurance state, separate
+                        confidence reasoning, findings, exceptions, and dated Recheck History.
+                      </p>
+                    </div>
+                    {controlDetail.evidencePageLink && (
+                      <button
+                        type="button"
+                        className="ct-btn ct-btn-secondary"
+                        onClick={() =>
+                          void openExternalUrl(controlDetail.evidencePageLink?.url)
+                        }
+                      >
+                        Open Report v{controlDetail.evidencePageLink.versionNumber} ↗
+                      </button>
+                    )}
+                  </div>
+
+                  {controlDetail.evidencePageLink && (
+                    <div className="ct-subbox ct-mt-4">
+                      <div className="ct-small">
+                        <strong>Bound Confluence Page:</strong>{' '}
+                        {controlDetail.evidencePageLink.title} (Space{' '}
+                        <strong>{controlDetail.evidencePageLink.spaceKey}</strong> · Page ID{' '}
+                        <code>{controlDetail.evidencePageLink.pageId}</code> · Version{' '}
+                        <strong>{controlDetail.evidencePageLink.versionNumber}</strong> · Updated{' '}
+                        {formatDateTime(controlDetail.evidencePageLink.updatedAt)})
+                      </div>
+                    </div>
+                  )}
+
+                  {!workspace?.confluenceConnected ? (
+                    <p className="ct-small ct-text-warn ct-mt-8">
+                      Confluence REST v2 access is not active on this installation yet (
+                      {workspace?.confluenceError ?? 'add Confluence scopes and upgrade install'}).
+                    </p>
+                  ) : (
+                    <div className="ct-form-grid ct-mt-8">
+                      <label className="ct-field">
+                        <span>Target Confluence Space</span>
+                        <select
+                          value={publishSpaceKey}
+                          disabled={Boolean(controlDetail.evidencePageLink)}
+                          onChange={(e) => setPublishSpaceKey(e.target.value)}
+                        >
+                          <option value="">First accessible space</option>
+                          {workspace.confluenceSpaces.map((sp) => (
+                            <option key={sp.id} value={sp.key}>
+                              {sp.key} — {sp.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="ct-field">
+                        <span>Publication Note (optional, appended to Recheck History)</span>
+                        <input
+                          type="text"
+                          value={publishNote}
+                          onChange={(e) => setPublishNote(e.target.value)}
+                          placeholder="e.g. Q4 audit readiness baseline"
+                        />
+                      </label>
+
+                      <div className="ct-field ct-field-full">
+                        <div className="ct-btn-row">
+                          <button
+                            type="button"
+                            className="ct-btn ct-btn-primary"
+                            disabled={publishingConfluence}
+                            onClick={() => void handlePublishConfluenceEvidence()}
+                          >
+                            {publishingConfluence
+                              ? 'Publishing to Confluence...'
+                              : controlDetail.evidencePageLink
+                                ? 'Update Confluence Evidence Report'
+                                : 'Publish Confluence Evidence Report'}
+                          </button>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -2642,7 +2974,11 @@ export function App(): React.ReactElement {
                                             : openTriageEditor(f, savedTriage)
                                         }
                                       >
-                                        {isEditing ? 'Close' : savedTriage ? 'Edit Triage' : 'Triage'}
+                                        {isEditing
+                                          ? 'Close'
+                                          : savedTriage
+                                            ? 'Edit Triage'
+                                            : 'Triage'}
                                       </button>
                                       {savedTriage && (
                                         <button
@@ -3015,10 +3351,11 @@ export function App(): React.ReactElement {
                                   className="ct-btn-link"
                                   onClick={() => void openExternalUrl(rec.provenance.sourceUrl)}
                                 >
-                                  {rec.key ?? rec.changeId ?? rec.provenance.sourceId} ↗
+                                  {rec.key ?? rec.changeId ?? rec.pageId ?? rec.provenance.sourceId}{' '}
+                                  ↗
                                 </button>
                               ) : (
-                                rec.key ?? rec.changeId ?? rec.provenance.sourceId
+                                rec.key ?? rec.changeId ?? rec.pageId ?? rec.provenance.sourceId
                               )}
                             </td>
                             <td>
@@ -3028,6 +3365,13 @@ export function App(): React.ReactElement {
                                   Paths: {rec.changedPaths.join(', ')}
                                 </div>
                               )}
+                              {rec.kind === 'confluence_page' &&
+                                rec.labels &&
+                                rec.labels.length > 0 && (
+                                  <div className="ct-small ct-muted">
+                                    Labels: {rec.labels.join(', ')}
+                                  </div>
+                                )}
                             </td>
                             <td className="ct-small">
                               {rec.kind === 'change'
@@ -3036,7 +3380,9 @@ export function App(): React.ReactElement {
                                       ? 'approvals unknown'
                                       : `${rec.approvals.length} approval(s)`
                                   }`
-                                : rec.status ?? rec.recordType ?? '—'}
+                                : rec.kind === 'confluence_page'
+                                  ? `Space ${rec.spaceKey ?? '—'} · v${rec.versionNumber ?? 1}`
+                                  : rec.status ?? rec.recordType ?? '—'}
                             </td>
                             <td className="ct-small">
                               {rec.kind === 'change' ? (
@@ -3045,12 +3391,21 @@ export function App(): React.ReactElement {
                                 ) : (
                                   <span className="ct-text-fail">No Jira key</span>
                                 )
+                              ) : rec.kind === 'confluence_page' ? (
+                                rec.ownerLabel ? (
+                                  `owner:${rec.ownerLabel}`
+                                ) : (
+                                  <span className="ct-text-fail">Missing owner label</span>
+                                )
                               ) : (
                                 rec.assignee ?? <span className="ct-text-fail">Unassigned</span>
                               )}
                             </td>
                             <td className="ct-small">
                               {rec.dueDate ??
+                                (rec.lastUpdatedAt
+                                  ? formatDateTime(rec.lastUpdatedAt)
+                                  : undefined) ??
                                 (rec.mergedAt ? formatDateTime(rec.mergedAt) : undefined) ??
                                 (rec.occurredAt ? formatDateTime(rec.occurredAt) : undefined) ??
                                 '—'}
@@ -3084,7 +3439,7 @@ export function App(): React.ReactElement {
       )}
 
       {/* ================================================================== */}
-      {/* TAB 3: CREATE CONTROL (LIVE JIRA + CROSS-SYSTEM C2 BUILDER)        */}
+      {/* TAB 3: CREATE CONTROL (LIVE JIRA + C2 CHANGE + C3 CONFLUENCE)      */}
       {/* ================================================================== */}
       {activeTab === 'create' && (
         <section className="ct-section">
@@ -3093,13 +3448,17 @@ export function App(): React.ReactElement {
               <div>
                 <h2>
                   {builderMode === 'jira'
-                    ? 'Create Live Jira Security Control'
-                    : 'Create Cross-System Change Control (C2)'}
+                    ? 'Create Live Jira Security Control (C1)'
+                    : builderMode === 'change'
+                      ? 'Create Cross-System Change Control (C2)'
+                      : 'Create Live Confluence Policy Control (C3)'}
                 </h2>
                 <p className="ct-muted ct-small">
                   {builderMode === 'jira'
                     ? 'Define scope against your real Jira projects, preview matched issues, dry-run your rule tree, and save.'
-                    : 'Evaluate Evidence Ledger code changes (imported or manual) against live Jira issue resolution with rules R09–R14.'}
+                    : builderMode === 'change'
+                      ? 'Evaluate Evidence Ledger code changes (imported or manual) against live Jira issue resolution with rules R09–R14.'
+                      : 'Verify live Confluence policy pages for required owner:<name> labels (R02) and annual review freshness (R07).'}
                 </p>
               </div>
               <div className="ct-btn-row">
@@ -3120,6 +3479,15 @@ export function App(): React.ReactElement {
                   onClick={() => switchBuilderMode('change')}
                 >
                   Cross-System Changes (C2)
+                </button>
+                <button
+                  type="button"
+                  className={`ct-btn ${
+                    builderMode === 'confluence' ? 'ct-btn-primary' : 'ct-btn-secondary'
+                  }`}
+                  onClick={() => switchBuilderMode('confluence')}
+                >
+                  Confluence Policies (C3)
                 </button>
               </div>
             </div>
@@ -3155,30 +3523,47 @@ export function App(): React.ReactElement {
                 />
               </label>
 
-              <label className="ct-field">
-                <span>
-                  {builderMode === 'jira'
-                    ? 'Jira Project'
-                    : 'Linked Jira Project (for remediation & context)'}
-                </span>
-                <select
-                  value={builderProjectKey}
-                  onChange={(e) => {
-                    const nextProj = e.target.value;
-                    setBuilderProjectKey(nextProj);
-                    setBuilderIssueTypes([]);
-                    setScopePreview(null);
-                    if (nextProj) void loadProjectMetadata(nextProj);
-                  }}
-                >
-                  <option value="">Select a Jira project...</option>
-                  {(metadata?.projects ?? workspace?.projects ?? []).map((p) => (
-                    <option key={p.key} value={p.key}>
-                      {p.key} — {p.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              {builderMode !== 'confluence' ? (
+                <label className="ct-field">
+                  <span>
+                    {builderMode === 'jira'
+                      ? 'Jira Project'
+                      : 'Linked Jira Project (for remediation & context)'}
+                  </span>
+                  <select
+                    value={builderProjectKey}
+                    onChange={(e) => {
+                      const nextProj = e.target.value;
+                      setBuilderProjectKey(nextProj);
+                      setBuilderIssueTypes([]);
+                      setScopePreview(null);
+                      if (nextProj) void loadProjectMetadata(nextProj);
+                    }}
+                  >
+                    <option value="">Select a Jira project...</option>
+                    {(metadata?.projects ?? workspace?.projects ?? []).map((p) => (
+                      <option key={p.key} value={p.key}>
+                        {p.key} — {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                <label className="ct-field">
+                  <span>Confluence Space</span>
+                  <select
+                    value={builderConfluenceSpaceKey}
+                    onChange={(e) => setBuilderConfluenceSpaceKey(e.target.value)}
+                  >
+                    <option value="">Select a Confluence space...</option>
+                    {(workspace?.confluenceSpaces ?? []).map((sp) => (
+                      <option key={sp.id} value={sp.key}>
+                        {sp.key} — {sp.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
 
               <label className="ct-field">
                 <span>Severity</span>
@@ -3255,7 +3640,7 @@ export function App(): React.ReactElement {
                     </div>
                   )}
                 </>
-              ) : (
+              ) : builderMode === 'change' ? (
                 <>
                   <label className="ct-field">
                     <span>Target Repositories (comma-separated, optional)</span>
@@ -3297,6 +3682,29 @@ export function App(): React.ReactElement {
                     />
                   </label>
                 </>
+              ) : (
+                <>
+                  <label className="ct-field">
+                    <span>Policy Page Labels Filter (comma-separated, optional)</span>
+                    <input
+                      type="text"
+                      value={builderConfluenceLabels}
+                      onChange={(e) => setBuilderConfluenceLabels(e.target.value)}
+                      placeholder="e.g. security-policy (leave blank for all pages in space)"
+                    />
+                  </label>
+
+                  <label className="ct-field">
+                    <span>Max Policy Review Age (Days — R07 Freshness)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={3650}
+                      value={builderPolicyMaxAgeDays}
+                      onChange={(e) => setBuilderPolicyMaxAgeDays(Number(e.target.value))}
+                    />
+                  </label>
+                </>
               )}
 
               <label className="ct-field">
@@ -3322,7 +3730,9 @@ export function App(): React.ReactElement {
                     max={
                       builderMode === 'jira'
                         ? builderRules.length
-                        : builderChangeRules.length
+                        : builderMode === 'change'
+                          ? builderChangeRules.length
+                          : builderConfluenceRules.length
                     }
                     value={builderGroupMin}
                     onChange={(e) => setBuilderGroupMin(Number(e.target.value))}
@@ -3347,41 +3757,52 @@ export function App(): React.ReactElement {
               <span className="ct-kpi-label">
                 {builderMode === 'jira'
                   ? 'Declarative Jira Rules (R01–R06)'
-                  : 'Declarative Cross-System Change Rules (R09–R14)'}
+                  : builderMode === 'change'
+                    ? 'Declarative Cross-System Change Rules (R09–R14)'
+                    : 'Declarative Confluence Policy Rules (R02 & R07)'}
               </span>
               <div className="ct-rule-list ct-mt-8">
-                {(builderMode === 'jira' ? builderRules : builderChangeRules).map(
-                  (rule, idx) => (
-                    <label key={rule.id} className="ct-rule-row">
-                      <input
-                        type="checkbox"
-                        checked={rule.enabled}
-                        onChange={(e) => {
-                          const checked = e.target.checked;
-                          if (builderMode === 'jira') {
-                            setBuilderRules((prev) =>
-                              prev.map((item, i) =>
-                                i === idx ? { ...item, enabled: checked } : item
-                              )
-                            );
-                          } else {
-                            setBuilderChangeRules((prev) =>
-                              prev.map((item, i) =>
-                                i === idx ? { ...item, enabled: checked } : item
-                              )
-                            );
-                          }
-                        }}
-                      />
-                      <div className="ct-rule-info">
-                        <strong>{rule.label}</strong>
-                        <span className="ct-small ct-muted">
-                          ({rule.type} · {rule.severity})
-                        </span>
-                      </div>
-                    </label>
-                  )
-                )}
+                {(builderMode === 'jira'
+                  ? builderRules
+                  : builderMode === 'change'
+                    ? builderChangeRules
+                    : builderConfluenceRules
+                ).map((rule, idx) => (
+                  <label key={rule.id} className="ct-rule-row">
+                    <input
+                      type="checkbox"
+                      checked={rule.enabled}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        if (builderMode === 'jira') {
+                          setBuilderRules((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, enabled: checked } : item
+                            )
+                          );
+                        } else if (builderMode === 'change') {
+                          setBuilderChangeRules((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, enabled: checked } : item
+                            )
+                          );
+                        } else {
+                          setBuilderConfluenceRules((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, enabled: checked } : item
+                            )
+                          );
+                        }
+                      }}
+                    />
+                    <div className="ct-rule-info">
+                      <strong>{rule.label}</strong>
+                      <span className="ct-small ct-muted">
+                        ({rule.type} · {rule.severity})
+                      </span>
+                    </div>
+                  </label>
+                ))}
               </div>
             </div>
 
@@ -3419,7 +3840,9 @@ export function App(): React.ReactElement {
                   ? 'Running Dry-Run...'
                   : builderMode === 'jira'
                     ? '2. Dry-Run Preview'
-                    : '1. Dry-Run Against Ledger + Live Jira'}
+                    : builderMode === 'change'
+                      ? '1. Dry-Run Against Ledger + Live Jira'
+                      : '1. Dry-Run Against Live Confluence'}
               </button>
               <button
                 type="submit"
@@ -3430,7 +3853,9 @@ export function App(): React.ReactElement {
                   ? 'Saving...'
                   : builderMode === 'jira'
                     ? '3. Save & Evaluate Control'
-                    : '2. Save & Evaluate Cross-System Control'}
+                    : builderMode === 'change'
+                      ? '2. Save & Evaluate Cross-System Control'
+                      : '2. Save & Evaluate Policy Control'}
               </button>
             </div>
           </form>
