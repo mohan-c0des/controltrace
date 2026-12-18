@@ -44,6 +44,14 @@ import {
   type ForgeResolverLike,
   type ResolverDeps,
 } from './resolvers/index';
+import {
+  rovoCheckControlStatus,
+  rovoConfirmRepairPlan,
+  rovoDraftRepairPlan,
+  rovoExplainControlFinding,
+  rovoFindControlDrift,
+  rovoListControls,
+} from './rovo/actions';
 
 // Instantiate Forge KVS and Queue wrappers once at module level per Forge best practices.
 const kvStore = createForgeKvStore(kvs as unknown as ForgeKvsLike);
@@ -105,3 +113,13 @@ export const handler = resolver.getDefinitions();
 
 /** Exported Forge `@forge/events` v2 consumer handler (`index.queueHandler`). */
 export { queueHandler };
+
+/** Exported Forge Rovo Agent & Atlassian MCP (`rovo:mcp`) action handlers. */
+export {
+  rovoListControls,
+  rovoCheckControlStatus,
+  rovoFindControlDrift,
+  rovoExplainControlFinding,
+  rovoDraftRepairPlan,
+  rovoConfirmRepairPlan,
+};
