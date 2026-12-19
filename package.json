@@ -7,7 +7,8 @@
     "test:adapters": "node --import tsx --test tests/adapters/*.test.ts",
     "test:services": "node --import tsx --test tests/services/*.test.ts",
     "test:resolvers": "node --import tsx --test tests/resolvers/*.test.ts",
-    "ci": "npm run guard:g1 && npm run typecheck && npm run test:domain && npm run test:tools && npm run test:adapters && npm run test:services && npm run test:resolvers"
+    "test:triggers": "node --import tsx --test tests/triggers/*.test.ts",
+    "ci": "npm run guard:g1 && npm run typecheck && npm run test:domain && npm run test:tools && npm run test:adapters && npm run test:services && npm run test:resolvers && npm run test:triggers"
   },
   "dependencies": {
     "@forge/api": "^8.6.0",

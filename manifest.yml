@@ -5,6 +5,22 @@ modules:
       resolver:
         function: resolver
       title: ControlTrace
+  
+  jira:issuePanel:
+    - key: controltrace-issue-panel
+      resource: main
+      resolver:
+        function: resolver
+      title: ControlTrace Findings
+      icon: https://developer.atlassian.com/platform/forge/images/issue-panel-icon.svg
+
+  trigger:
+    - key: stale-evidence-trigger
+      function: stale-ev-trigger
+      events:
+        - avi:jira:updated:issue
+        - avi:jira:created:issuelink
+        - avi:jira:deleted:issuelink
 
   consumer:
     - key: controltrace-jobs-consumer
@@ -168,6 +184,8 @@ modules:
       handler: index.rovoDraftRepairPlan
     - key: rovo-confirm-plan
       handler: index.rovoConfirmRepairPlan
+    - key: stale-ev-trigger
+      handler: index.staleEvidenceTrigger
 
 resources:
   - key: main

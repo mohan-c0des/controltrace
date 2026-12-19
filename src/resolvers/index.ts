@@ -39,16 +39,22 @@ import {
   validateControl,
 } from '../domain/evaluator';
 import { collectTargetKinds } from '../domain/population';
+import {
+  renderMarkdownEvidenceReport,
+  type MarkdownEvidenceReport,
+} from '../domain/markdownReport';
 import type {
   ActionRecord,
   AuditEvent,
   ChangeEvidence,
+  CheckResult,
   CollectionReport,
   Control,
   EvaluationDiff,
   EvaluationResult,
   Evidence,
   ExceptionRecord,
+  Finding,
   JiraScope,
   Predicate,
   RuleNode,
@@ -501,6 +507,22 @@ const InstallSamplePackInputSchema = z.object({
   confluenceSpaceKey: z.string().trim().min(1).max(255).optional(),
 });
 
+const GetIssuePanelFindingsInputSchema = z
+  .object({
+    issueKey: z
+      .string()
+      .trim()
+      .toUpperCase()
+      .regex(/^[A-Z][A-Z0-9_]{1,15}-\d+$/, 'Invalid Jira issue key format.')
+      .optional(),
+  })
+  .default({});
+
+const ExportMarkdownEvidenceInputSchema = z.object({
+  controlId: SafeIdSchema,
+  evaluationId: SafeIdSchema.optional(),
+});
+
 // ============================================================================
 // 3. View-Model Output Types
 // ============================================================================
@@ -560,6 +582,38 @@ export interface DryRunControlData {
   ruleDescription: string;
   previewResult: EvaluationResult;
   jql?: string;
+}
+
+export interface IssuePanelControlItem {
+  controlId: string;
+  controlName: string;
+  controlStatement: string;
+  severity: Control['severity'];
+  evaluationId: string | null;
+  evaluatedAt: string | null;
+  state: EvaluationResult['state'] | null;
+  confidence: EvaluationResult['confidence'] | null;
+  confidenceReasons: string[];
+  staleMarker: StaleMarkerRecord | null;
+  matchKind: 'direct_evidence' | 'linked_change';
+  recordIds: string[];
+  checks: CheckResult[];
+  findings: Finding[];
+  triage: Record<string, TriageDecision>;
+  passedCount: number;
+  failedCount: number;
+  unknownCount: number;
+}
+
+export interface IssuePanelFindingsData {
+  issueKey: string;
+  projectKey: string;
+  siteBaseUrl?: string;
+  controls: IssuePanelControlItem[];
+  totalFindings: number;
+  actionableFindings: number;
+  evaluatedControlCount: number;
+  disclaimer: string;
 }
 
 // ============================================================================
@@ -1660,6 +1714,199 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
       withContext(req, async (deps) => {
         const { pack } = buildPackInstaller(deps);
         return pack.reset(deps.actorAccountId);
+      }),
+    /**
+     * Load all ControlTrace controls, checks, and findings touching a specific
+     * Jira issue (directly as Jira evidence or via linked ChangeEvidence) (F16).
+     */
+    getIssuePanelFindings: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<IssuePanelFindingsData>> =>
+      withContext(req, async (deps, context) => {
+        const parsed = GetIssuePanelFindingsInputSchema.parse(req?.payload ?? {});
+        const resolvedKey = (
+          parsed.issueKey ?? context.extension?.issue?.key ?? ''
+        )
+          .trim()
+          .toUpperCase();
+
+        if (!resolvedKey) {
+          throw new ServiceValidationError(
+            'Jira issue key is required for the ControlTrace issue panel.'
+          );
+        }
+
+        const projectKey =
+          (context.extension?.project?.key ?? resolvedKey.split('-')[0] ?? '')
+            .trim()
+            .toUpperCase();
+
+        const controls = await deps.repos.controls.list();
+        const matchedControls: IssuePanelControlItem[] = [];
+        let evaluatedControlCount = 0;
+
+        for (const control of controls) {
+          const [latestEvaluation, staleMarker, triage] = await Promise.all([
+            deps.repos.evaluations.getLatest(control.id),
+            deps.repos.jobs.getStaleMarker(control.id),
+            deps.repos.triage.listMap(control.id),
+          ]);
+
+          if (!latestEvaluation) continue;
+          evaluatedControlCount += 1;
+
+          const evidence = await deps.repos.evaluations.getEvidence(
+            latestEvaluation.id
+          );
+
+          const directRecordIds = new Set<string>();
+          const linkedRecordIds = new Set<string>();
+
+          for (const ev of evidence) {
+            if (ev.kind === 'jira_issue' && ev.key.toUpperCase() === resolvedKey) {
+              directRecordIds.add(ev.id);
+            } else if (
+              ev.kind === 'change' &&
+              ev.linkedJiraKeys.some((k) => k.trim().toUpperCase() === resolvedKey)
+            ) {
+              linkedRecordIds.add(ev.id);
+            }
+          }
+
+          const allRecordIds = new Set<string>([
+            ...directRecordIds,
+            ...linkedRecordIds,
+          ]);
+          const expectedJiraRecordId = `jira:${resolvedKey}`.toUpperCase();
+
+          const checks = latestEvaluation.checks.filter(
+            (c) =>
+              allRecordIds.has(c.recordId) ||
+              c.recordId.toUpperCase() === expectedJiraRecordId ||
+              c.refs.some((r) => r.sourceId.trim().toUpperCase() === resolvedKey)
+          );
+
+          const findings = latestEvaluation.findings.filter(
+            (f) =>
+              allRecordIds.has(f.recordId) ||
+              f.recordId.toUpperCase() === expectedJiraRecordId ||
+              f.refs.some((r) => r.sourceId.trim().toUpperCase() === resolvedKey)
+          );
+
+          if (allRecordIds.size === 0 && checks.length === 0 && findings.length === 0) {
+            continue;
+          }
+
+          const relevantTriage: Record<string, TriageDecision> = {};
+          for (const f of findings) {
+            if (triage[f.key]) {
+              relevantTriage[f.key] = triage[f.key];
+            }
+          }
+
+          const hasDirect =
+            directRecordIds.size > 0 ||
+            checks.some((c) => c.recordId.toUpperCase() === expectedJiraRecordId);
+
+          matchedControls.push({
+            controlId: control.id,
+            controlName: control.name,
+            controlStatement: control.statement,
+            severity: control.severity,
+            evaluationId: latestEvaluation.id,
+            evaluatedAt: latestEvaluation.evaluatedAt,
+            state: latestEvaluation.state,
+            confidence: latestEvaluation.confidence,
+            confidenceReasons: latestEvaluation.confidenceReasons,
+            staleMarker,
+            matchKind: hasDirect ? 'direct_evidence' : 'linked_change',
+            recordIds: Array.from(allRecordIds),
+            checks,
+            findings,
+            triage: relevantTriage,
+            passedCount: checks.filter((c) => c.status === 'pass').length,
+            failedCount: checks.filter((c) => c.status === 'fail' && !c.excepted).length,
+            unknownCount: checks.filter((c) => c.status === 'unknown').length,
+          });
+        }
+
+        matchedControls.sort((a, b) => {
+          if (b.failedCount !== a.failedCount) return b.failedCount - a.failedCount;
+          if (b.unknownCount !== a.unknownCount) return b.unknownCount - a.unknownCount;
+          return a.controlName.localeCompare(b.controlName);
+        });
+
+        let totalFindings = 0;
+        let actionableFindings = 0;
+        for (const item of matchedControls) {
+          totalFindings += item.findings.length;
+          actionableFindings += item.findings.filter(
+            (f) =>
+              !f.excepted &&
+              f.status !== 'accepted' &&
+              f.status !== 'false_positive' &&
+              f.status !== 'resolved'
+          ).length;
+        }
+
+        return {
+          issueKey: resolvedKey,
+          projectKey,
+          siteBaseUrl: deps.siteBaseUrl,
+          controls: matchedControls,
+          totalFindings,
+          actionableFindings,
+          evaluatedControlCount,
+          disclaimer:
+            'ControlTrace provides readiness evidence for human review. It is not a certification and does not guarantee compliance.',
+        };
+      }),
+
+    /**
+     * Render a downloadable Markdown Evidence Report for any evaluated control,
+     * providing a zero-dependency fallback when Confluence publishing is unavailable (F09).
+     */
+    exportMarkdownEvidenceReport: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<MarkdownEvidenceReport>> =>
+      withContext(req, async (deps) => {
+        const parsed = ExportMarkdownEvidenceInputSchema.parse(req?.payload ?? {});
+        const control = await deps.repos.controls.get(parsed.controlId);
+        if (!control) {
+          throw new ServiceNotFoundError(`Control "${parsed.controlId}" not found.`);
+        }
+
+        const evaluation = parsed.evaluationId
+          ? await deps.repos.evaluations.getById(control.id, parsed.evaluationId)
+          : await deps.repos.evaluations.getLatest(control.id);
+
+        if (!evaluation) {
+          throw new ServiceValidationError(
+            'Run an evaluation before exporting a Markdown evidence report.'
+          );
+        }
+
+        const { governance } = buildGovernance(deps);
+        const [previousEvaluation, evidence, triage, exceptions] = await Promise.all([
+          deps.repos.evaluations.getPrevious(control.id, evaluation.id),
+          deps.repos.evaluations.getEvidence(evaluation.id),
+          deps.repos.triage.listMap(control.id),
+          governance.exceptions.list(control.id),
+        ]);
+
+        const diff = previousEvaluation
+          ? diffEvaluations(previousEvaluation, evaluation)
+          : null;
+
+        return renderMarkdownEvidenceReport({
+          control,
+          evaluation,
+          diff,
+          evidence,
+          triage,
+          exceptions,
+          generatedAt: (deps.now ?? defaultClock)(),
+        });
       }),
   };
 

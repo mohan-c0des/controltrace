@@ -1,27 +1,39 @@
 /**
- * ControlTrace v3 — Live Jira Project Page Custom UI (WP07–WP10)
+ * ControlTrace v3 — Live Jira Project Page & Issue Panel Router (WP07–WP13C)
  *
  * Connects directly to the tenant-scoped Forge backend resolvers in
  * `src/resolvers/index.ts` via `@forge/bridge`.
  *
- * Views:
- * 1. Overview        — Control assurance summary, separate State / Confidence /
- *                      Priority badges, stale markers, and live Run / Recheck.
- * 2. Control Detail  — Plain-language rule tree, scope & permission note,
- *                      before/after Recheck Diff, inline Finding Triage (F07),
- *                      Exception Lifecycle (F13), Two-Step Confirmed Jira &
- *                      Confluence Remediation (F08), standalone Confluence
- *                      Evidence Report publishing (F09), evidence table, and
- *                      live Rovo/MCP read-only tool parity verification.
- * 3. Create Control  — Live Jira (C1), Cross-System Change (C2), and Live
- *                      Confluence Policy (C3) builders with Scope Preview (F02)
- *                      and non-persisted Dry-Run Preview (F03).
- * 4. Evidence Ledger — User-owned JSON batch import & manual PR/change editor (F11).
- * 5. Audit Trail     — Monthly-partitioned append-only event log & JSON export.
+ * Entry routing:
+ * - When mounted inside `jira:issuePanel` (`controltrace-issue-panel`), renders
+ *   the compact read-only `<IssuePanel />` (`F16`) without firing project-page
+ *   bootstrap calls.
+ * - When mounted inside `jira:projectPage` (`controltrace-project-page`), renders
+ *   the full `<ProjectPageApp />`:
+ *   1. Start & Setup   — Three-path onboarding router (F01) & 1-click Sample Pack (F12).
+ *   2. Controls        — Overview summary, separate State / Confidence / Priority
+ *                        badges, stale markers, and live Run / Recheck.
+ *   3. Control Detail  — Stale (F18) & Truncation (F04) banners, plain-language
+ *                        rule tree, Recheck Diff (F10), inline Triage (F07),
+ *                        Exceptions (F13), Two-Step Remediation (F08), Confluence
+ *                        + offline Markdown/Printable Evidence Reports (F09),
+ *                        Evidence Inspection Drawer (F06), Evaluation History (F10),
+ *                        and live Rovo/MCP contract parity verification.
+ *   4. Create Control  — Live Jira (C1), Cross-System Change (C2), and Live
+ *                        Confluence Policy (C3) builders with Scope & Dry-Run Previews.
+ *   5. Evidence Ledger — User-owned JSON batch import & manual PR/change editor (F11).
+ *   6. Audit Trail     — Monthly-partitioned append-only event log & JSON export.
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { invoke, router } from '@forge/bridge';
+import { invoke, router, view } from '@forge/bridge';
+import { IssuePanel } from './IssuePanel';
+import {
+  EvidenceDrawer,
+  type DrawerCheckResult,
+  type DrawerEvidenceRecord,
+  type DrawerFinding,
+} from './EvidenceDrawer';
 
 // ============================================================================
 // 1. UI View-Model Types (Mirrors `src/resolvers/index.ts` Envelopes)
@@ -55,6 +67,15 @@ type ExceptionStatus =
 type ResolverResponse<T> =
   | { ok: true; data: T }
   | { ok: false; error: { code: string; message: string; issues?: string[] } };
+
+interface ForgeViewContext {
+  moduleKey?: string;
+  extension?: {
+    type?: string;
+    issue?: { id?: string; key?: string };
+    project?: { id?: string; key?: string };
+  };
+}
 
 interface JiraProject {
   id: string;
@@ -106,6 +127,11 @@ interface PublishedConfluencePageResult {
   link: ConfluenceEvidencePageLink;
 }
 
+interface MarkdownEvidenceReport {
+  filename: string;
+  markdown: string;
+}
+
 interface WorkspaceContextData {
   siteId: string;
   siteBaseUrl?: string;
@@ -131,28 +157,9 @@ interface JiraMetadataBundle {
   permissions: Record<string, boolean>;
 }
 
-interface SourceLink {
-  label: string;
-  url?: string;
-  system: string;
-  sourceId: string;
-}
-
-interface Finding {
-  key: string;
-  ruleId: string;
-  ruleType: string;
-  recordId: string;
-  severity: Severity;
-  title: string;
-  explanation: string;
-  status: string;
-  refs: SourceLink[];
-  humanReviewRequired: boolean;
-  uncertaintyNote?: string;
-  excepted?: boolean;
-  reopenedReason?: string;
-}
+type CheckResult = DrawerCheckResult;
+type Finding = DrawerFinding;
+type EvidenceRecord = DrawerEvidenceRecord;
 
 interface EvaluationResult {
   id: string;
@@ -179,6 +186,7 @@ interface EvaluationResult {
     unknown: number;
     notApplicable: number;
   };
+  checks: CheckResult[];
   findings: Finding[];
   incompleteReasons: string[];
 }
@@ -270,56 +278,6 @@ interface ControlOverviewItem {
   activeFindingCount: number;
   staleMarker: StaleMarkerRecord | null;
   activeJob: JobRecord | null;
-}
-
-interface EvidenceRecord {
-  id: string;
-  kind: string;
-  key?: string;
-  summary?: string;
-  status?: string;
-  priority?: string;
-  assignee?: string;
-  dueDate?: string;
-  title?: string;
-  pageId?: string;
-  spaceKey?: string;
-  labels?: string[];
-  ownerLabel?: string;
-  lastUpdatedAt?: string;
-  versionNumber?: number;
-  repository?: string;
-  changeId?: string;
-  changedPaths?: string[];
-  linkedJiraKeys?: string[];
-  approvals?: ChangeApproval[];
-  checks?: ChangeCheck[];
-  mergedAt?: string;
-  exceptionId?: string;
-  recordType?: string;
-  subject?: string;
-  occurredAt?: string;
-  provenance: {
-    mode: 'live' | 'imported' | 'manual';
-    system: string;
-    sourceId: string;
-    sourceUrl?: string;
-    capturedAt: string;
-    lastEditedAt?: string;
-    editedBy?: string;
-  };
-}
-
-interface ChangeApproval {
-  by: string;
-  group?: string;
-  at?: string;
-}
-
-interface ChangeCheck {
-  name: string;
-  status: 'pass' | 'fail' | 'pending';
-  at?: string;
 }
 
 interface LedgerSummary {
@@ -675,6 +633,65 @@ async function callResolver<T>(
   }
 }
 
+function triggerFileDownload(filename: string, content: string, mimeType: string): boolean {
+  try {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+    URL.revokeObjectURL(url);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function openPrintableMarkdown(report: MarkdownEvidenceReport): boolean {
+  try {
+    const win = window.open('', '_blank', 'noopener,noreferrer');
+    if (!win) {
+      window.print();
+      return false;
+    }
+    win.document.write(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtml(report.filename)}</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #172B4D; max-width: 900px; margin: 24px auto; padding: 0 20px; }
+    pre { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.5; background: #F7F8F9; padding: 16px; border: 1px solid #DFE1E6; border-radius: 6px; }
+    .bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+    @media print { .bar { display: none; } pre { border: none; background: #FFF; padding: 0; } }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <strong>${escapeHtml(report.filename)}</strong>
+    <button onclick="window.print()">Print / Save as PDF</button>
+  </div>
+  <pre>${escapeHtml(report.markdown)}</pre>
+</body>
+</html>`);
+    win.document.close();
+    win.focus();
+    win.print();
+    return true;
+  } catch {
+    window.print();
+    return false;
+  }
+}
+
 // ============================================================================
 // 3. Builder Form State
 // ============================================================================
@@ -821,15 +838,89 @@ function defaultConfluenceRuleDrafts(): BuilderRuleDraft[] {
 }
 
 // ============================================================================
-// 4. Main App Component
+// 4. Context-Aware Forge Surface Router (`jira:issuePanel` vs `jira:projectPage`)
 // ============================================================================
 
 export function App(): React.ReactElement {
+  const [surface, setSurface] = useState<'loading' | 'issuePanel' | 'projectPage'>('loading');
+  const [panelContext, setPanelContext] = useState<{
+    issueKey?: string;
+    projectKey?: string;
+  }>({});
+
+  useEffect(() => {
+    let active = true;
+    async function detectSurface() {
+      try {
+        const ctx = (await view.getContext()) as ForgeViewContext | undefined;
+        if (!active) return;
+
+        const moduleKey = ctx?.moduleKey ?? '';
+        const extType = ctx?.extension?.type ?? '';
+        const issueKey = ctx?.extension?.issue?.key;
+        const projectKey = ctx?.extension?.project?.key;
+
+        const isIssuePanel =
+          moduleKey === 'controltrace-issue-panel' ||
+          extType === 'jira:issuePanel' ||
+          (Boolean(issueKey) && extType !== 'jira:projectPage');
+
+        if (isIssuePanel) {
+          setPanelContext({ issueKey, projectKey });
+          setSurface('issuePanel');
+        } else {
+          setSurface('projectPage');
+        }
+      } catch {
+        if (active) setSurface('projectPage');
+      }
+    }
+
+    void detectSurface();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (surface === 'loading') {
+    return (
+      <div
+        style={{
+          fontFamily:
+            '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, sans-serif',
+          padding: 16,
+          fontSize: 13,
+          color: '#626F86',
+        }}
+      >
+        Loading ControlTrace...
+      </div>
+    );
+  }
+
+  if (surface === 'issuePanel') {
+    return (
+      <IssuePanel
+        issueKey={panelContext.issueKey}
+        projectKey={panelContext.projectKey}
+      />
+    );
+  }
+
+  return <ProjectPageApp />;
+}
+
+// ============================================================================
+// 5. Full Jira Project Page Application (`jira:projectPage`)
+// ============================================================================
+
+function ProjectPageApp(): React.ReactElement {
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [workspace, setWorkspace] = useState<WorkspaceContextData | null>(null);
   const [controls, setControls] = useState<ControlOverviewItem[]>([]);
   const [selectedControlId, setSelectedControlId] = useState<string | null>(null);
   const [controlDetail, setControlDetail] = useState<ControlDetailData | null>(null);
+  const [viewingEvaluationId, setViewingEvaluationId] = useState<string | null>(null);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
 
   const [loadingWorkspace, setLoadingWorkspace] = useState(true);
@@ -842,6 +933,11 @@ export function App(): React.ReactElement {
     tone: 'info' | 'success' | 'warning' | 'error';
     text: string;
   } | null>(null);
+
+  // WP13C Evidence Inspection Drawer (F06) & Offline Markdown Report (F09)
+  const [inspectedRecordId, setInspectedRecordId] = useState<string | null>(null);
+  const [markdownReport, setMarkdownReport] = useState<MarkdownEvidenceReport | null>(null);
+  const [exportingMarkdown, setExportingMarkdown] = useState(false);
 
   // Rovo/MCP parity inspector state
   const [toolParityJson, setToolParityJson] = useState<string | null>(null);
@@ -977,16 +1073,23 @@ export function App(): React.ReactElement {
   }, []);
 
   const loadControlDetail = useCallback(
-    async (controlId: string) => {
+    async (controlId: string, evaluationId?: string) => {
       setLoadingDetail(true);
       setToolParityJson(null);
-      const res = await callResolver<ControlDetailData>('getControlDetail', {
+      setMarkdownReport(null);
+      setInspectedRecordId(null);
+
+      const payload: Record<string, unknown> = {
         controlId,
         historyLimit: 20,
-      });
+      };
+      if (evaluationId) payload.evaluationId = evaluationId;
+
+      const res = await callResolver<ControlDetailData>('getControlDetail', payload);
       setLoadingDetail(false);
       if (res.ok) {
         setControlDetail(res.data);
+        setViewingEvaluationId(evaluationId ?? null);
         const defaultProj =
           res.data.control.scope.jira?.projects[0] ||
           workspace?.extensionProjectKey ||
@@ -1157,11 +1260,47 @@ export function App(): React.ReactElement {
   }, [activeJob, loadControlDetail, loadOverview, selectedControlId]);
 
   // --------------------------------------------------------------------------
+  // Computed Inspected Record for Evidence Drawer (F06)
+  // --------------------------------------------------------------------------
+
+  const inspectedRecord = useMemo<EvidenceRecord | null>(() => {
+    if (!inspectedRecordId || !controlDetail) return null;
+    const target = inspectedRecordId.toUpperCase();
+    const matched = controlDetail.evidence.find(
+      (ev) => ev.id.toUpperCase() === target
+    );
+    if (matched) return matched;
+
+    // Fallback when a finding references a record ID not present in the evidence list
+    const finding = controlDetail.latestEvaluation?.findings.find(
+      (f) => f.recordId.toUpperCase() === target
+    );
+    const firstRef = finding?.refs[0];
+    return {
+      id: inspectedRecordId,
+      kind: inspectedRecordId.startsWith('jira:')
+        ? 'jira_issue'
+        : inspectedRecordId.startsWith('confluence:')
+          ? 'confluence_page'
+          : 'change',
+      summary: finding?.title ?? inspectedRecordId,
+      provenance: {
+        mode: 'live',
+        system: firstRef?.system ?? 'jira',
+        sourceId: firstRef?.sourceId ?? inspectedRecordId,
+        sourceUrl: firstRef?.url,
+        capturedAt: controlDetail.latestEvaluation?.evaluatedAt ?? new Date().toISOString(),
+      },
+    };
+  }, [controlDetail, inspectedRecordId]);
+
+  // --------------------------------------------------------------------------
   // Actions
   // --------------------------------------------------------------------------
 
   const openControl = async (controlId: string) => {
     setSelectedControlId(controlId);
+    setViewingEvaluationId(null);
     setActiveTab('detail');
     setTriageTargetKey(null);
     setShowExceptionForm(false);
@@ -1169,6 +1308,8 @@ export function App(): React.ReactElement {
     setDraftPlan(null);
     setConfirmResult(null);
     setConfirmChecked(false);
+    setInspectedRecordId(null);
+    setMarkdownReport(null);
     await loadControlDetail(controlId);
   };
 
@@ -1275,6 +1416,65 @@ export function App(): React.ReactElement {
   };
 
   // --------------------------------------------------------------------------
+  // WP13C Offline Markdown & Printable Evidence Report Handlers (F09 Fallback)
+  // --------------------------------------------------------------------------
+
+  const handleExportMarkdownReport = async (mode: 'download' | 'preview' | 'print') => {
+    if (!controlDetail || !controlDetail.latestEvaluation) return;
+    setExportingMarkdown(true);
+    const res = await callResolver<MarkdownEvidenceReport>(
+      'exportMarkdownEvidenceReport',
+      {
+        controlId: controlDetail.control.id,
+        evaluationId: controlDetail.latestEvaluation.id,
+      }
+    );
+    setExportingMarkdown(false);
+
+    if (!res.ok) {
+      setBanner({
+        tone: 'error',
+        text: `Markdown export failed: ${res.error.message}`,
+      });
+      return;
+    }
+
+    setMarkdownReport(res.data);
+
+    if (mode === 'download') {
+      const downloaded = triggerFileDownload(
+        res.data.filename,
+        res.data.markdown,
+        'text/markdown;charset=utf-8'
+      );
+      setBanner({
+        tone: 'success',
+        text: downloaded
+          ? `Downloaded Markdown evidence report (${res.data.filename}).`
+          : `Generated Markdown evidence report (${res.data.filename}) below.`,
+      });
+    } else if (mode === 'print') {
+      openPrintableMarkdown(res.data);
+    }
+  };
+
+  const handleCopyMarkdown = async () => {
+    if (!markdownReport) return;
+    try {
+      await navigator.clipboard.writeText(markdownReport.markdown);
+      setBanner({
+        tone: 'success',
+        text: `Copied ${markdownReport.filename} to clipboard.`,
+      });
+    } catch {
+      setBanner({
+        tone: 'warning',
+        text: 'Clipboard access blocked in iframe — select the Markdown preview text below to copy.',
+      });
+    }
+  };
+
+  // --------------------------------------------------------------------------
   // WP08 Governance Handlers: Triage, Exceptions & Two-Step Confirmed Writes
   // --------------------------------------------------------------------------
 
@@ -1321,7 +1521,7 @@ export function App(): React.ReactElement {
         tone: 'success',
         text: `Triage decision "${TRIAGE_LABELS[res.data.decision]}" saved. Click Run Live Recheck to apply it to the control state.`,
       });
-      await loadControlDetail(controlDetail.control.id);
+      await loadControlDetail(controlDetail.control.id, viewingEvaluationId ?? undefined);
     }
   };
 
@@ -1341,7 +1541,7 @@ export function App(): React.ReactElement {
       tone: 'success',
       text: 'Triage decision cleared. Run Live Recheck to re-evaluate the finding.',
     });
-    await loadControlDetail(controlDetail.control.id);
+    await loadControlDetail(controlDetail.control.id, viewingEvaluationId ?? undefined);
   };
 
   const openExceptionFormPrefilled = () => {
@@ -1395,7 +1595,7 @@ export function App(): React.ReactElement {
       tone: 'success',
       text: `Exception ${res.data.id} requested (expires ${res.data.expiresAt}). Approval by a distinct approver is required before it overlays failures.`,
     });
-    await loadControlDetail(controlDetail.control.id);
+    await loadControlDetail(controlDetail.control.id, viewingEvaluationId ?? undefined);
   };
 
   const handleExceptionAction = async (
@@ -1430,7 +1630,7 @@ export function App(): React.ReactElement {
       tone: 'success',
       text: `Exception ${res.data.id} is now "${EXCEPTION_STATUS_LABELS[res.data.status]}". Click Run Live Recheck to update control assurance state.`,
     });
-    await loadControlDetail(controlDetail.control.id);
+    await loadControlDetail(controlDetail.control.id, viewingEvaluationId ?? undefined);
   };
 
   const handleDraftRepairPlan = async () => {
@@ -1496,7 +1696,7 @@ export function App(): React.ReactElement {
       text: `Repair plan ${res.data.planId} ${res.data.overallStatus}: ${res.data.completedCount} succeeded, ${res.data.failedCount} failed (authorized by ${res.data.authorizedBy}).`,
     });
     if (controlDetail) {
-      await loadControlDetail(controlDetail.control.id);
+      await loadControlDetail(controlDetail.control.id, viewingEvaluationId ?? undefined);
     }
   };
 
@@ -1523,7 +1723,7 @@ export function App(): React.ReactElement {
     if (!res.ok) {
       setBanner({
         tone: 'error',
-        text: `Confluence publish failed: ${res.error.message}`,
+        text: `Confluence publish failed: ${res.error.message}. Use Download Markdown or Printable View below as an offline fallback.`,
       });
       return;
     }
@@ -1539,7 +1739,7 @@ export function App(): React.ReactElement {
       tone: 'success',
       text: `${actionLabel}: "${res.data.link.title}" (v${res.data.link.versionNumber}, space ${res.data.link.spaceKey}).`,
     });
-    await loadControlDetail(controlDetail.control.id);
+    await loadControlDetail(controlDetail.control.id, viewingEvaluationId ?? undefined);
   };
 
   // --------------------------------------------------------------------------
@@ -1911,12 +2111,17 @@ export function App(): React.ReactElement {
         .map((s) => s.trim())
         .filter(Boolean);
 
+      const parsedMaxAge = Number(builderPolicyMaxAgeDays);
+      const safeMaxAgeDays = Number.isFinite(parsedMaxAge)
+        ? Math.max(0, Math.floor(parsedMaxAge))
+        : 365;
+
       const activeConfluenceRules = builderConfluenceRules
         .filter((r) => r.enabled)
         .map((r) => {
           const params: Record<string, string | number | boolean | string[]> = { ...r.params };
           if (r.type === 'freshness') {
-            params.maxAgeDays = Math.max(1, Number(builderPolicyMaxAgeDays) || 365);
+            params.maxAgeDays = safeMaxAgeDays;
           }
           return {
             id: r.id,
@@ -2143,17 +2348,7 @@ export function App(): React.ReactElement {
       return;
     }
     setExportedAuditJson(res.data.json);
-    try {
-      const blob = new Blob([res.data.json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = res.data.filename;
-      link.click();
-      URL.revokeObjectURL(url);
-    } catch {
-      // Download blocked in strict sandbox; JSON is rendered inline below.
-    }
+    triggerFileDownload(res.data.filename, res.data.json, 'application/json');
   };
 
   // --------------------------------------------------------------------------
@@ -2183,6 +2378,18 @@ export function App(): React.ReactElement {
   return (
     <div className="ct-root">
       <style>{APP_STYLES}</style>
+
+      {/* Evidence Inspection Slide-Over Drawer (WP13C / F06) */}
+      <EvidenceDrawer
+        record={inspectedRecord}
+        checks={controlDetail?.latestEvaluation?.checks ?? []}
+        findings={controlDetail?.latestEvaluation?.findings ?? []}
+        triage={controlDetail?.triage ?? {}}
+        onClose={() => setInspectedRecordId(null)}
+        onSelectFindingForTriage={(finding) =>
+          openTriageEditor(finding, controlDetail?.triage?.[finding.key])
+        }
+      />
 
       {/* Top Header */}
       <header className="ct-header">
@@ -2588,7 +2795,9 @@ export function App(): React.ReactElement {
             {packHealth?.installed && packHealth.manifest && (
               <div className="ct-subbox ct-mt-12">
                 <div className="ct-small">
-                  <strong>Manifest ({packHealth.manifest.packId} v{packHealth.manifest.packVersion}):</strong>{' '}
+                  <strong>
+                    Manifest ({packHealth.manifest.packId} v{packHealth.manifest.packVersion}):
+                  </strong>{' '}
                   Project <strong>{packHealth.manifest.projectKey}</strong>
                   {packHealth.manifest.confluenceSpaceKey
                     ? ` · Space ${packHealth.manifest.confluenceSpaceKey}`
@@ -2841,8 +3050,12 @@ export function App(): React.ReactElement {
                           </button>
                           <span className="ct-version-tag">v{item.control.version}</span>
                           {item.staleMarker && (
-                            <span className="ct-pill ct-pill-warn">
-                              May be outdated ({item.staleMarker.triggeredByIssueKey ?? 'changed'})
+                            <span
+                              className="ct-pill ct-pill-warn"
+                              title={item.staleMarker.reason}
+                            >
+                              Evidence changed — Recheck (
+                              {item.staleMarker.triggeredByIssueKey ?? 'updated'})
                             </span>
                           )}
                         </div>
@@ -2909,6 +3122,58 @@ export function App(): React.ReactElement {
             </div>
           ) : (
             <>
+              {/* Historical Snapshot Banner (F10) */}
+              {viewingEvaluationId && controlDetail.latestEvaluation && (
+                <div className="ct-banner ct-banner-info">
+                  <span>
+                    <strong>Viewing Historical Evaluation:</strong>{' '}
+                    <code>{controlDetail.latestEvaluation.id}</code> (evaluated{' '}
+                    {formatDateTime(controlDetail.latestEvaluation.evaluatedAt)}). Recheck evaluates
+                    current evidence and never rewrites history.
+                  </span>
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-secondary ct-btn-xs"
+                    onClick={() => void loadControlDetail(controlDetail.control.id)}
+                  >
+                    Return to Latest
+                  </button>
+                </div>
+              )}
+
+              {/* Stale-Evidence Banner (WP13B / WP13C / F18) */}
+              {controlDetail.staleMarker && !viewingEvaluationId && (
+                <div className="ct-banner ct-banner-warning">
+                  <div>
+                    <strong>Evidence changed since last evaluation. Recheck.</strong>{' '}
+                    {controlDetail.staleMarker.reason}{' '}
+                    <span className="ct-small">
+                      ({formatDateTime(controlDetail.staleMarker.markedAt)})
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-primary ct-btn-xs"
+                    disabled={busyControlId === controlDetail.control.id}
+                    onClick={() => void handleRunEvaluation(controlDetail.control.id)}
+                  >
+                    {busyControlId === controlDetail.control.id ? 'Rechecking...' : 'Recheck Now'}
+                  </button>
+                </div>
+              )}
+
+              {/* Truncation Banner (Section 14.4 Copy Deck / F04) */}
+              {controlDetail.latestEvaluation?.scopeSummary.truncated && (
+                <div className="ct-banner ct-banner-error">
+                  <div>
+                    <strong>Truncated Population:</strong> Evaluated{' '}
+                    {controlDetail.latestEvaluation.scopeSummary.evaluated} of{' '}
+                    {controlDetail.latestEvaluation.scopeSummary.matched} matching records. This
+                    control cannot be Ready for review until the full scope is evaluated.
+                  </div>
+                </div>
+              )}
+
               {/* Control Header Card */}
               <div className="ct-card">
                 <div className="ct-card-head">
@@ -3059,8 +3324,13 @@ export function App(): React.ReactElement {
               {/* Recheck Before/After Diff */}
               {controlDetail.diff && (
                 <div className="ct-card">
-                  <h3>Latest Recheck Diff (Before → After)</h3>
-                  <div className="ct-badge-row ct-mt-8">
+                  <div className="ct-card-head">
+                    <h3>Latest Recheck Diff (Before → After)</h3>
+                    <span className="ct-small ct-muted">
+                      Recheck evaluates current evidence. It does not rewrite history.
+                    </span>
+                  </div>
+                  <div className="ct-badge-row">
                     <span className={`ct-pill ct-state-${controlDetail.diff.stateFrom}`}>
                       Before: {STATE_LABELS[controlDetail.diff.stateFrom]}
                     </span>
@@ -3082,8 +3352,14 @@ export function App(): React.ReactElement {
                     <ul className="ct-list ct-small ct-mt-8">
                       {controlDetail.diff.changed.slice(0, 10).map((ch) => (
                         <li key={`${ch.key}-${ch.to}`}>
-                          <strong>{ch.recordId}</strong> ({ch.ruleId}): {ch.from} →{' '}
-                          <strong>{ch.to}</strong> — {ch.reason}
+                          <button
+                            type="button"
+                            className="ct-btn-link"
+                            onClick={() => setInspectedRecordId(ch.recordId)}
+                          >
+                            <strong>{ch.recordId}</strong>
+                          </button>{' '}
+                          ({ch.ruleId}): {ch.from} → <strong>{ch.to}</strong> — {ch.reason}
                         </li>
                       ))}
                     </ul>
@@ -3248,10 +3524,14 @@ export function App(): React.ReactElement {
                                 </div>
                                 <div className="ct-small ct-muted ct-mt-4">
                                   {act.targetProjectKey && (
-                                    <span>Project: <strong>{act.targetProjectKey}</strong> · </span>
+                                    <span>
+                                      Project: <strong>{act.targetProjectKey}</strong> ·{' '}
+                                    </span>
                                   )}
                                   {act.targetSpaceKey && (
-                                    <span>Space: <strong>{act.targetSpaceKey}</strong> · </span>
+                                    <span>
+                                      Space: <strong>{act.targetSpaceKey}</strong> ·{' '}
+                                    </span>
                                   )}
                                   Affected records: {act.affectedRecordIds.join(', ') || 'None'} ·{' '}
                                   Idempotency key: <code>{act.idemKey.slice(0, 12)}</code>
@@ -3393,28 +3673,46 @@ export function App(): React.ReactElement {
                 </div>
               )}
 
-              {/* Confluence Evidence Report Publisher (WP10 F09) */}
+              {/* Evidence Package Publisher — Confluence + Offline Markdown / Printable Fallback (F09) */}
               {controlDetail.latestEvaluation && (
                 <div className="ct-card">
                   <div className="ct-card-head">
                     <div>
-                      <h3>Confluence Evidence Report (F09)</h3>
+                      <h3>Evidence Package — Confluence &amp; Offline Export (F09)</h3>
                       <p className="ct-small ct-muted">
-                        Publish an audit-ready Confluence page with assurance state, separate
-                        confidence reasoning, findings, exceptions, and dated Recheck History.
+                        Publish an audit-ready Confluence page with dated Recheck History, or export
+                        an offline Markdown / printable dossier anytime.
                       </p>
                     </div>
-                    {controlDetail.evidencePageLink && (
+                    <div className="ct-btn-row">
+                      {controlDetail.evidencePageLink && (
+                        <button
+                          type="button"
+                          className="ct-btn ct-btn-secondary"
+                          onClick={() =>
+                            void openExternalUrl(controlDetail.evidencePageLink?.url)
+                          }
+                        >
+                          Open Confluence v{controlDetail.evidencePageLink.versionNumber} ↗
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="ct-btn ct-btn-secondary"
-                        onClick={() =>
-                          void openExternalUrl(controlDetail.evidencePageLink?.url)
-                        }
+                        disabled={exportingMarkdown}
+                        onClick={() => void handleExportMarkdownReport('download')}
                       >
-                        Open Report v{controlDetail.evidencePageLink.versionNumber} ↗
+                        {exportingMarkdown ? 'Generating...' : 'Download Markdown (.md)'}
                       </button>
-                    )}
+                      <button
+                        type="button"
+                        className="ct-btn ct-btn-secondary"
+                        disabled={exportingMarkdown}
+                        onClick={() => void handleExportMarkdownReport('print')}
+                      >
+                        Printable View
+                      </button>
+                    </div>
                   </div>
 
                   {controlDetail.evidencePageLink && (
@@ -3432,8 +3730,10 @@ export function App(): React.ReactElement {
 
                   {!workspace?.confluenceConnected ? (
                     <p className="ct-small ct-text-warn ct-mt-8">
-                      Confluence REST v2 access is not active on this installation yet (
-                      {workspace?.confluenceError ?? 'add Confluence scopes and upgrade install'}).
+                      Confluence REST v2 access is unavailable (
+                      {workspace?.confluenceError ?? 'check Confluence permissions'}). Use{' '}
+                      <strong>Download Markdown (.md)</strong> or <strong>Printable View</strong>{' '}
+                      above so you are never blocked.
                     </p>
                   ) : (
                     <div className="ct-form-grid ct-mt-8">
@@ -3477,20 +3777,75 @@ export function App(): React.ReactElement {
                                 ? 'Update Confluence Evidence Report'
                                 : 'Publish Confluence Evidence Report'}
                           </button>
+                          <button
+                            type="button"
+                            className="ct-btn ct-btn-secondary"
+                            disabled={exportingMarkdown}
+                            onClick={() => void handleExportMarkdownReport('preview')}
+                          >
+                            Preview Markdown Inline
+                          </button>
                         </div>
                       </div>
+                    </div>
+                  )}
+
+                  {/* Inline Markdown Preview & Fallback Controls */}
+                  {markdownReport && (
+                    <div className="ct-subbox ct-mt-12">
+                      <div className="ct-card-head">
+                        <div>
+                          <strong>Offline Markdown Dossier: </strong>
+                          <code>{markdownReport.filename}</code>
+                        </div>
+                        <div className="ct-btn-row">
+                          <button
+                            type="button"
+                            className="ct-btn ct-btn-secondary ct-btn-xs"
+                            onClick={() => void handleCopyMarkdown()}
+                          >
+                            Copy Markdown
+                          </button>
+                          <button
+                            type="button"
+                            className="ct-btn ct-btn-secondary ct-btn-xs"
+                            onClick={() =>
+                              triggerFileDownload(
+                                markdownReport.filename,
+                                markdownReport.markdown,
+                                'text/markdown;charset=utf-8'
+                              )
+                            }
+                          >
+                            Save .md
+                          </button>
+                          <button
+                            type="button"
+                            className="ct-btn ct-btn-secondary ct-btn-xs"
+                            onClick={() => openPrintableMarkdown(markdownReport)}
+                          >
+                            Print
+                          </button>
+                          <button
+                            type="button"
+                            className="ct-btn-link"
+                            onClick={() => setMarkdownReport(null)}
+                          >
+                            Hide
+                          </button>
+                        </div>
+                      </div>
+                      <pre className="ct-pre ct-pre-scroll">{markdownReport.markdown}</pre>
                     </div>
                   )}
                 </div>
               )}
 
-              {/* Findings Table with Inline Triage Controls (WP08 F07) */}
+              {/* Findings Table with Evidence Drawer Trigger (F06) & Inline Triage (F07) */}
               {controlDetail.latestEvaluation && (
                 <div className="ct-card">
                   <div className="ct-card-head">
-                    <h3>
-                      Findings ({controlDetail.latestEvaluation.findings.length})
-                    </h3>
+                    <h3>Findings ({controlDetail.latestEvaluation.findings.length})</h3>
                     {controlDetail.latestEvaluation.findings.length > 0 && (
                       <button
                         type="button"
@@ -3580,6 +3935,13 @@ export function App(): React.ReactElement {
                                   </td>
                                   <td>
                                     <div className="ct-btn-row">
+                                      <button
+                                        type="button"
+                                        className="ct-btn ct-btn-secondary ct-btn-xs"
+                                        onClick={() => setInspectedRecordId(f.recordId)}
+                                      >
+                                        Inspect
+                                      </button>
                                       <button
                                         type="button"
                                         className="ct-btn ct-btn-secondary ct-btn-xs"
@@ -3939,9 +4301,17 @@ export function App(): React.ReactElement {
                 )}
               </div>
 
-              {/* Evaluated Evidence Records */}
+              {/* Evaluated Evidence Records (Click any record to open Evidence Drawer F06) */}
               <div className="ct-card">
-                <h3>Collected Evidence ({controlDetail.evidence.length})</h3>
+                <div className="ct-card-head">
+                  <div>
+                    <h3>Collected Evidence ({controlDetail.evidence.length})</h3>
+                    <p className="ct-small ct-muted">
+                      Click <strong>Inspect</strong> on any record to open the Evidence Inspection
+                      Drawer with per-rule comparisons, timestamps, and missing-data diagnostics.
+                    </p>
+                  </div>
+                </div>
                 {controlDetail.evidence.length === 0 ? (
                   <p className="ct-muted">No evidence records captured for this evaluation.</p>
                 ) : (
@@ -3955,6 +4325,7 @@ export function App(): React.ReactElement {
                           <th>Owner / Links</th>
                           <th>Date</th>
                           <th>Provenance</th>
+                          <th>Inspect</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -4027,23 +4398,122 @@ export function App(): React.ReactElement {
                                 '—'}
                             </td>
                             <td>
-                              <span
-                                className={`ct-pill ${
-                                  rec.provenance.mode === 'live'
-                                    ? 'ct-pill-pass'
-                                    : 'ct-pill-warn'
-                                }`}
-                              >
-                                {rec.provenance.mode} · {rec.provenance.system}
-                              </span>
+                              <div className="ct-badge-row" style={{ marginTop: 0 }}>
+                                <span
+                                  className={`ct-pill ${
+                                    rec.provenance.mode === 'live'
+                                      ? 'ct-pill-pass'
+                                      : 'ct-pill-warn'
+                                  }`}
+                                >
+                                  {rec.provenance.mode} · {rec.provenance.system}
+                                </span>
+                                {(rec.provenance.displayTags ?? []).map((tag) => (
+                                  <span key={tag} className="ct-pill ct-state-blocked">
+                                    {tag}
+                                  </span>
+                                ))}
+                              </div>
                               {rec.provenance.editedBy && (
                                 <div className="ct-small ct-muted ct-mt-4">
                                   Edited by {rec.provenance.editedBy}
                                 </div>
                               )}
                             </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="ct-btn ct-btn-secondary ct-btn-xs"
+                                onClick={() => setInspectedRecordId(rec.id)}
+                              >
+                                Inspect
+                              </button>
+                            </td>
                           </tr>
                         ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Evaluation History (WP13C / F10) */}
+              <div className="ct-card">
+                <div className="ct-card-head">
+                  <div>
+                    <h3>Evaluation History ({controlDetail.history.length})</h3>
+                    <p className="ct-small ct-muted">
+                      Recheck evaluates current evidence. It does not rewrite history. Full
+                      snapshots are kept for the latest 20 evaluations.
+                    </p>
+                  </div>
+                </div>
+                {controlDetail.history.length === 0 ? (
+                  <p className="ct-muted ct-small">No historical evaluations yet.</p>
+                ) : (
+                  <div className="ct-table-wrap">
+                    <table className="ct-table">
+                      <thead>
+                        <tr>
+                          <th>Evaluated At</th>
+                          <th>State</th>
+                          <th>Confidence</th>
+                          <th>Counts</th>
+                          <th>Actor</th>
+                          <th>Snapshot</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {controlDetail.history.map((item, idx) => {
+                          const isSelected =
+                            controlDetail.latestEvaluation?.id === item.id;
+                          return (
+                            <tr key={item.id}>
+                              <td className="ct-small">
+                                <div className="ct-bold">{formatDateTime(item.evaluatedAt)}</div>
+                                <div className="ct-muted">
+                                  <code>{item.id}</code>
+                                  {idx === 0 ? ' (Latest)' : ''}
+                                </div>
+                              </td>
+                              <td>
+                                <span className={`ct-pill ct-state-${item.state}`}>
+                                  {STATE_LABELS[item.state]}
+                                </span>
+                              </td>
+                              <td>
+                                <span className={`ct-pill ct-conf-${item.confidence}`}>
+                                  {CONFIDENCE_LABELS[item.confidence]}
+                                </span>
+                              </td>
+                              <td className="ct-small">
+                                {item.counts.passed} pass · {item.counts.failed} fail ·{' '}
+                                {item.counts.unknown} unknown
+                              </td>
+                              <td className="ct-small">{item.evaluatedBy}</td>
+                              <td>
+                                {item.compacted ? (
+                                  <span className="ct-pill ct-pill-neutral">Compacted</span>
+                                ) : isSelected ? (
+                                  <span className="ct-pill ct-pill-pass">Viewing</span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="ct-btn ct-btn-secondary ct-btn-xs"
+                                    onClick={() =>
+                                      void loadControlDetail(
+                                        controlDetail.control.id,
+                                        idx === 0 ? undefined : item.id
+                                      )
+                                    }
+                                  >
+                                    Inspect Run
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -4311,10 +4781,10 @@ export function App(): React.ReactElement {
                   </label>
 
                   <label className="ct-field">
-                    <span>Max Policy Review Age (Days — R07 Freshness)</span>
+                    <span>Max Policy Review Age (Days — 0 fails all pages for freshness test)</span>
                     <input
                       type="number"
-                      min={1}
+                      min={0}
                       max={3650}
                       value={builderPolicyMaxAgeDays}
                       onChange={(e) => setBuilderPolicyMaxAgeDays(Number(e.target.value))}
@@ -5123,7 +5593,7 @@ export function App(): React.ReactElement {
 }
 
 // ============================================================================
-// 5. Scoped Atlassian-Inspired Styles (Zero External CSS Dependencies)
+// 6. Scoped Atlassian-Inspired Styles (Zero External CSS Dependencies)
 // ============================================================================
 
 const APP_STYLES = `

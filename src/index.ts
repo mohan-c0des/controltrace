@@ -1,13 +1,16 @@
 /**
- * ControlTrace v3 — Forge Runtime Entry Point (WP07C + WP10C)
+ * ControlTrace v3 — Forge Runtime Entry Point (WP07C + WP10C + WP12 + WP13B)
  *
  * Bridges Atlassian Forge runtime primitives (`@forge/resolver`, `@forge/api`,
  * `@forge/kvs`, `@forge/events` v2) to our testable ControlTrace layers:
  * - `handler`: Interactive Custom UI resolver definitions using `api.asUser()`
  *   so Jira and Confluence reads/writes respect user permissions and attribute
- *   audit logs to the acting human.
+ *   audit logs to the acting human (shared by `jira:projectPage` & `jira:issuePanel`).
  * - `queueHandler`: Background `@forge/events` v2 async queue consumer for
  *   multi-page chunked evaluations (`controltrace-jobs`).
+ * - `staleEvidenceTrigger`: Lightweight Jira product trigger (`F18`) that marks
+ *   affected controls stale in KVS when in-scope issues or links change.
+ * - `rovo*`: Grounded Rovo Agent & Atlassian MCP (`rovo:mcp`) action handlers.
  */
 
 import Resolver from '@forge/resolver';
@@ -52,6 +55,7 @@ import {
   rovoFindControlDrift,
   rovoListControls,
 } from './rovo/actions';
+import { createStaleEvidenceHandler } from './triggers/staleEvidence';
 
 // Instantiate Forge KVS and Queue wrappers once at module level per Forge best practices.
 const kvStore = createForgeKvStore(kvs as unknown as ForgeKvsLike);
@@ -113,6 +117,9 @@ export const handler = resolver.getDefinitions();
 
 /** Exported Forge `@forge/events` v2 consumer handler (`index.queueHandler`). */
 export { queueHandler };
+
+/** Exported Forge Jira product trigger handler (`index.staleEvidenceTrigger`). */
+export const staleEvidenceTrigger = createStaleEvidenceHandler({ kvStore });
 
 /** Exported Forge Rovo Agent & Atlassian MCP (`rovo:mcp`) action handlers. */
 export {
