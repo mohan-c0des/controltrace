@@ -46,8 +46,15 @@ export type ExceptionStatus =
   | 'rejected'
   | 'closed';
 
-export type ActiveTab = 'setup' | 'overview' | 'detail' | 'create' | 'ledger' | 'audit';
-export type BuilderMode = 'jira' | 'change' | 'confluence' | 'incident';
+export type ActiveTab =
+  | 'setup'
+  | 'overview'
+  | 'detail'
+  | 'create'
+  | 'ledger'
+  | 'audit'
+  | 'connections';
+export type BuilderMode = 'jira' | 'change' | 'confluence' | 'incident' | 'access_review';
 export type ApprovalFormMode = 'omit' | 'none' | 'approved';
 export type CheckFormMode = 'omit' | 'pass' | 'fail' | 'pending';
 
@@ -66,6 +73,8 @@ export interface ForgeViewContext {
     type?: string;
     issue?: { id?: string; key?: string };
     project?: { id?: string; key?: string };
+    content?: { id?: string };
+    space?: { id?: string; key?: string };
   };
 }
 
@@ -230,6 +239,8 @@ export interface Control {
   createdAt: string;
   updatedAt: string;
   allowEmptyPopulation: boolean;
+  scheduledDriftEnabled?: boolean;
+  driftTrackingIssueKey?: string;
   exceptionPolicy?: {
     allowExceptions: boolean;
     requireDistinctApprover: boolean;
@@ -549,6 +560,42 @@ export interface PackHealthReport {
   missingControlIds: string[];
   ledgerRecordCount: number;
   notes: string[];
+}
+
+export interface BitbucketCapabilityCheck {
+  supported: boolean;
+  detail: string;
+}
+
+export interface BitbucketCapabilityReport {
+  connected: boolean;
+  workspace: string;
+  checkedAt: string;
+  checkedRepository?: string;
+  capabilities: {
+    repositories: BitbucketCapabilityCheck;
+    pullRequests: BitbucketCapabilityCheck;
+    approvals: BitbucketCapabilityCheck;
+    changedPaths: BitbucketCapabilityCheck;
+    mergeMetadata: BitbucketCapabilityCheck;
+    jiraKeys: BitbucketCapabilityCheck;
+  };
+  discoveredRepositories: string[];
+}
+
+export interface BitbucketConnectionView {
+  configured: boolean;
+  enabled: boolean;
+  workspace: string;
+  repositories: string[];
+  reviewerGroup?: string;
+  securityReviewers: string[];
+  windowDays: number;
+  hasToken: boolean;
+  tokenHint?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+  lastCapabilityReport?: BitbucketCapabilityReport | null;
 }
 
 // ============================================================================

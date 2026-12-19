@@ -1,19 +1,17 @@
 /**
- * ControlTrace v3 — Create & Edit Control Builder Tab (WP14C-2 / F02, F03, WP17)
+ * ControlTrace v3 — Create & Edit Control Builder Tab (WP15D-3)
  *
  * Self-contained builder for creating version-1 controls and editing existing
  * controls into immutable new versions (`updateControl`).
  *
  * Supported control patterns:
- * - C1: Live Jira Security Issues (`owner_required`, `field_required`, `due_date_met`,
- *       `link_required`, `within_sla_days`) with Scope Preview (F02) & Dry-Run (F03).
- * - C2: Cross-System Auth Changes (`linked_issue_required`, `reviewer_approval`,
- *       `approval_before_merge`, `exception_valid`, `checks_passed`, `source_consistency`).
- * - C3: Live Confluence Policies (`owner_required`, `freshness` — allows `0` days for
- *       deterministic mutation testing).
- * - C4: Resolved Security Incidents (`linked_item_timing` R08, `owner_required`, `within_sla_days`).
- * - P1 Depth: Optional `when` applicability predicate and nested `ALL` / `ANY` / `AT_LEAST`
- *   rule sub-groups.
+ * - C1: Live Jira Security Issues (R01–R06) with Scope Preview (F02) & Dry-Run (F03)
+ * - C2: Cross-System Auth Changes (R09–R14, Live Bitbucket or Evidence Ledger)
+ * - C3: Live Confluence Policies (R02 & R07 — allows `0` days for mutation testing)
+ * - C4: Resolved Security Incidents (R08 `linked_item_timing`)
+ * - C5: System Access Reviews (R07 90-day freshness + R01 reviewer on `ledger`)
+ * - P1/P2: `when` predicates, nested `ALL`/`ANY`/`AT_LEAST` groups, and opt-in
+ *   Scheduled Drift Detection (`F21`).
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -64,6 +62,7 @@ interface FlattenedLeafRule {
   type: string;
   label: string;
   severity: Severity;
+  appliesTo?: string;
   params: Record<string, string | number | boolean | string[]>;
   when?: { field: string; op: string; value?: unknown }[];
   inNestedGroup: boolean;
@@ -226,6 +225,27 @@ function defaultIncidentRuleDrafts(): BuilderRuleDraft[] {
   ];
 }
 
+function defaultAccessReviewRuleDrafts(): BuilderRuleDraft[] {
+  return [
+    {
+      enabled: true,
+      id: 'r07_ar_fresh',
+      type: 'freshness',
+      label: 'Access review completed within review window (90 days)',
+      severity: 'high',
+      params: { dateField: 'occurredAt', maxAgeDays: 90 },
+    },
+    {
+      enabled: true,
+      id: 'r01_ar_reviewer',
+      type: 'field_required',
+      label: 'Access review has a named reviewer',
+      severity: 'medium',
+      params: { field: 'reviewer' },
+    },
+  ];
+}
+
 function extractLeafRulesFromNode(
   node: unknown,
   insideNested = false
@@ -251,6 +271,7 @@ function extractLeafRulesFromNode(
         type: obj.type,
         label: typeof obj.label === 'string' ? obj.label : obj.id,
         severity: (obj.severity as Severity) || 'medium',
+        appliesTo: typeof obj.appliesTo === 'string' ? obj.appliesTo : undefined,
         params:
           (obj.params as Record<string, string | number | boolean | string[]>) ?? {},
         when: Array.isArray(obj.when)
@@ -304,6 +325,8 @@ export function ControlBuilderTab({
   const [builderWhenOp, setBuilderWhenOp] = useState<'eq' | 'ne' | 'contains' | 'exists'>('eq');
   const [builderWhenValue, setBuilderWhenValue] = useState('');
   const [builderAllowEmpty, setBuilderAllowEmpty] = useState(false);
+  const [builderScheduledDriftEnabled, setBuilderScheduledDriftEnabled] = useState(false);
+  const [builderDriftTrackingIssueKey, setBuilderDriftTrackingIssueKey] = useState('');
 
   const [builderRules, setBuilderRules] = useState<BuilderRuleDraft[]>(defaultRuleDrafts);
   const [builderChangeRules, setBuilderChangeRules] =
@@ -312,7 +335,12 @@ export function ControlBuilderTab({
     useState<BuilderRuleDraft[]>(defaultConfluenceRuleDrafts);
   const [builderIncidentRules, setBuilderIncidentRules] =
     useState<BuilderRuleDraft[]>(defaultIncidentRuleDrafts);
+  const [builderAccessReviewRules, setBuilderAccessReviewRules] =
+    useState<BuilderRuleDraft[]>(defaultAccessReviewRuleDrafts);
 
+  const [builderAccessReviewRecordType, setBuilderAccessReviewRecordType] =
+    useState('access_review');
+  const [builderAccessReviewMaxAgeDays, setBuilderAccessReviewMaxAgeDays] = useState(90);
   const [builderIncidentLinkType, setBuilderIncidentLinkType] = useState('Relates');
   const [builderIncidentMaxDays, setBuilderIncidentMaxDays] = useState(14);
   const [builderConfluenceSpaceKey, setBuilderConfluenceSpaceKey] = useState(defaultSpace);
@@ -360,6 +388,13 @@ export function ControlBuilderTab({
       );
       setBuilderSeverity('high');
       setBuilderExtraJql('');
+    } else if (nextMode === 'access_review') {
+      setBuilderName('In-scope systems have quarterly access reviews (90 days)');
+      setBuilderStatement(
+        'Every in-scope system must have a completed access review with a named reviewer within the last 90 days.'
+      );
+      setBuilderSeverity('high');
+      setBuilderWindowDays(90);
     } else {
       setBuilderName('Critical security issues are owned and scheduled');
       setBuilderStatement(
@@ -378,16 +413,21 @@ export function ControlBuilderTab({
       setBuilderOwner((prev) => prev || workspace?.actor.displayName || '');
       setBuilderProjectKey((prev) => prev || defaultProj);
       setBuilderConfluenceSpaceKey((prev) => prev || defaultSpace);
+      setBuilderGroupOp('all');
+      setBuilderGroupMin(1);
       setBuilderNestedEnabled(false);
       setBuilderNestedOp('any');
       setBuilderNestedMin(1);
       setBuilderWhenField('');
       setBuilderWhenOp('eq');
       setBuilderWhenValue('');
+      setBuilderScheduledDriftEnabled(false);
+      setBuilderDriftTrackingIssueKey('');
       setBuilderRules(defaultRuleDrafts());
       setBuilderChangeRules(defaultChangeRuleDrafts());
       setBuilderConfluenceRules(defaultConfluenceRuleDrafts());
       setBuilderIncidentRules(defaultIncidentRuleDrafts());
+      setBuilderAccessReviewRules(defaultAccessReviewRuleDrafts());
       applyModeDefaults(initialMode);
       if (workspace?.jiraConnected && defaultProj) {
         void loadProjectMetadata(defaultProj);
@@ -399,13 +439,20 @@ export function ControlBuilderTab({
     const leaves = extractLeafRulesFromNode(ctrl.rules);
     const leafByType = new Map(leaves.map((l) => [l.type, l]));
 
+    const isLedgerGeneric =
+      leaves.some((l) => l.appliesTo === 'ledger') ||
+      (Boolean(ctrl.scope.ledger) &&
+        !ctrl.scope.ledger!.recordTypes.includes('pull_request'));
+
     const detectedMode: BuilderMode = ctrl.scope.confluence?.spaceKeys?.length
       ? 'confluence'
-      : ctrl.scope.ledger
-        ? 'change'
-        : leaves.some((l) => l.type === 'linked_item_timing')
-          ? 'incident'
-          : 'jira';
+      : isLedgerGeneric
+        ? 'access_review'
+        : ctrl.scope.ledger
+          ? 'change'
+          : leaves.some((l) => l.type === 'linked_item_timing')
+            ? 'incident'
+            : 'jira';
 
     setBuilderMode(detectedMode);
     setBuilderName(ctrl.name);
@@ -415,10 +462,14 @@ export function ControlBuilderTab({
     setBuilderWindowDays(ctrl.reviewWindowDays);
     setBuilderMaxRecords(ctrl.scope.maxRecords ?? 200);
     setBuilderAllowEmpty(Boolean(ctrl.allowEmptyPopulation));
+    setBuilderScheduledDriftEnabled(Boolean(ctrl.scheduledDriftEnabled));
+    setBuilderDriftTrackingIssueKey(ctrl.driftTrackingIssueKey ?? '');
 
-    const rootGroup = ctrl.rules as
-      | { op?: 'all' | 'any' | 'at_least'; min?: number; children?: unknown[] }
-      | undefined;
+    const rootGroup = ctrl.rules as {
+      op?: 'all' | 'any' | 'at_least';
+      min?: number;
+      children?: unknown[];
+    };
     setBuilderGroupOp(rootGroup?.op ?? 'all');
     setBuilderGroupMin(rootGroup?.min ?? 1);
 
@@ -473,6 +524,27 @@ export function ControlBuilderTab({
       setBuilderPolicyMaxAgeDays(Number.isFinite(maxAge) ? maxAge : 365);
       setBuilderConfluenceRules(
         defaultConfluenceRuleDrafts().map((d) => {
+          const match = leafByType.get(d.type);
+          return match
+            ? {
+                ...d,
+                id: match.id,
+                enabled: true,
+                inNestedGroup: match.inNestedGroup,
+                params: match.params,
+              }
+            : { ...d, enabled: false, inNestedGroup: false };
+        })
+      );
+    } else if (detectedMode === 'access_review') {
+      setBuilderAccessReviewRecordType(
+        ctrl.scope.ledger?.recordTypes?.[0] ?? 'access_review'
+      );
+      const freshRule = leafByType.get('freshness');
+      const maxAge = Number(freshRule?.params?.maxAgeDays);
+      setBuilderAccessReviewMaxAgeDays(Number.isFinite(maxAge) ? maxAge : 90);
+      setBuilderAccessReviewRules(
+        defaultAccessReviewRuleDrafts().map((d) => {
           const match = leafByType.get(d.type);
           return match
             ? {
@@ -566,7 +638,7 @@ export function ControlBuilderTab({
       type: string;
       label: string;
       severity: Severity;
-      appliesTo: 'jira_issue' | 'confluence_page' | 'change';
+      appliesTo: 'jira_issue' | 'confluence_page' | 'change' | 'ledger';
       when?: { field: string; op: 'eq' | 'ne' | 'contains' | 'exists'; value?: unknown }[];
       params: Record<string, string | number | boolean | string[]>;
     },
@@ -626,6 +698,56 @@ export function ControlBuilderTab({
   };
 
   const buildCandidatePayload = () => {
+    const driftPatch = {
+      scheduledDriftEnabled: builderScheduledDriftEnabled,
+      driftTrackingIssueKey:
+        builderDriftTrackingIssueKey.trim().toUpperCase() || undefined,
+    };
+
+    if (builderMode === 'access_review') {
+      const parsedAge = Number(builderAccessReviewMaxAgeDays);
+      const safeMaxAgeDays = Number.isFinite(parsedAge)
+        ? Math.max(0, Math.floor(parsedAge))
+        : 90;
+
+      const activeArRules = builderAccessReviewRules
+        .filter((r) => r.enabled)
+        .map((r) => {
+          const params: Record<string, string | number | boolean | string[]> = { ...r.params };
+          if (r.type === 'freshness') {
+            params.maxAgeDays = safeMaxAgeDays;
+          }
+          return {
+            inNestedGroup: Boolean(r.inNestedGroup),
+            rule: {
+              id: r.id,
+              type: r.type,
+              label: r.label,
+              severity: r.severity,
+              appliesTo: 'ledger' as const,
+              params,
+            },
+          };
+        });
+
+      return {
+        name: builderName.trim(),
+        statement: builderStatement.trim(),
+        owner: builderOwner.trim() || undefined,
+        severity: builderSeverity,
+        reviewWindowDays: Math.max(0, Number(builderWindowDays) || 90),
+        scope: {
+          ledger: {
+            recordTypes: [builderAccessReviewRecordType.trim() || 'access_review'],
+          },
+          maxRecords: Math.max(1, Math.min(2000, Number(builderMaxRecords) || 200)),
+        },
+        rules: assembleRuleTree(activeArRules),
+        allowEmptyPopulation: builderAllowEmpty,
+        ...driftPatch,
+      };
+    }
+
     if (builderMode === 'confluence') {
       const labels = builderConfluenceLabels
         .split(',')
@@ -672,6 +794,7 @@ export function ControlBuilderTab({
         },
         rules: assembleRuleTree(activeConfluenceRules),
         allowEmptyPopulation: builderAllowEmpty,
+        ...driftPatch,
       };
     }
 
@@ -733,6 +856,7 @@ export function ControlBuilderTab({
         },
         rules: assembleRuleTree(activeChangeRules),
         allowEmptyPopulation: builderAllowEmpty,
+        ...driftPatch,
       };
     }
 
@@ -779,6 +903,7 @@ export function ControlBuilderTab({
         },
         rules: assembleRuleTree(activeIncidentRules),
         allowEmptyPopulation: builderAllowEmpty,
+        ...driftPatch,
       };
     }
 
@@ -796,7 +921,6 @@ export function ControlBuilderTab({
         },
       }));
 
-    // Preserve any non-priority population filter (e.g., sev-critical label fallback) when editing
     const preservedNonPriorityFilters = editingControl?.scope.populationFilter?.filter(
       (p) => !(p.field === 'priority' && p.op === 'eq')
     );
@@ -826,6 +950,7 @@ export function ControlBuilderTab({
       },
       rules: assembleRuleTree(activeRules),
       allowEmptyPopulation: builderAllowEmpty,
+      ...driftPatch,
     };
   };
 
@@ -927,7 +1052,9 @@ export function ControlBuilderTab({
         ? builderChangeRules
         : builderMode === 'confluence'
           ? builderConfluenceRules
-          : builderIncidentRules;
+          : builderMode === 'access_review'
+            ? builderAccessReviewRules
+            : builderIncidentRules;
 
   const updateActiveDraftList = (
     updater: (prev: BuilderRuleDraft[]) => BuilderRuleDraft[]
@@ -935,6 +1062,7 @@ export function ControlBuilderTab({
     if (builderMode === 'jira') setBuilderRules(updater);
     else if (builderMode === 'change') setBuilderChangeRules(updater);
     else if (builderMode === 'confluence') setBuilderConfluenceRules(updater);
+    else if (builderMode === 'access_review') setBuilderAccessReviewRules(updater);
     else setBuilderIncidentRules(updater);
   };
 
@@ -952,7 +1080,9 @@ export function ControlBuilderTab({
                     ? 'Create Cross-System Change Control (C2)'
                     : builderMode === 'confluence'
                       ? 'Create Live Confluence Policy Control (C3)'
-                      : 'Create Incident Follow-Through Control (C4)'}
+                      : builderMode === 'access_review'
+                        ? 'Create System Access Review Control (C5)'
+                        : 'Create Incident Follow-Through Control (C4)'}
             </h2>
             <p className="ct-muted ct-small">
               {editingControl
@@ -960,10 +1090,12 @@ export function ControlBuilderTab({
                 : builderMode === 'jira'
                   ? 'Define scope against your real Jira projects, preview matched issues, dry-run your rule tree, and save.'
                   : builderMode === 'change'
-                    ? 'Evaluate Evidence Ledger code changes (imported or manual) against live Jira issue resolution with rules R09–R14.'
+                    ? 'Evaluate live Bitbucket Cloud or Evidence Ledger code changes against live Jira issue resolution with rules R09–R14.'
                     : builderMode === 'confluence'
                       ? 'Verify live Confluence policy pages for required owner:<name> labels (R02) and review freshness (R07 — supports 0 days for mutation testing).'
-                      : 'Verify resolved Jira incidents have a linked postmortem or follow-up created within your SLA window (R08).'}
+                      : builderMode === 'access_review'
+                        ? 'Verify quarterly system access reviews imported via JSON or CSV in the Evidence Ledger (R07 90-day freshness + R01 reviewer required).'
+                        : 'Verify resolved Jira incidents have a linked postmortem or follow-up created within your SLA window (R08).'}
             </p>
           </div>
           <div className="ct-btn-row">
@@ -1013,6 +1145,15 @@ export function ControlBuilderTab({
                 >
                   Incidents (C4)
                 </button>
+                <button
+                  type="button"
+                  className={`ct-btn ${
+                    builderMode === 'access_review' ? 'ct-btn-primary' : 'ct-btn-secondary'
+                  }`}
+                  onClick={() => applyModeDefaults('access_review')}
+                >
+                  Access Reviews (C5)
+                </button>
               </>
             )}
           </div>
@@ -1049,7 +1190,17 @@ export function ControlBuilderTab({
             />
           </label>
 
-          {builderMode !== 'confluence' ? (
+          {builderMode === 'access_review' ? (
+            <label className="ct-field">
+              <span>Ledger Record Type (C5)</span>
+              <input
+                type="text"
+                value={builderAccessReviewRecordType}
+                onChange={(e) => setBuilderAccessReviewRecordType(e.target.value)}
+                placeholder="access_review"
+              />
+            </label>
+          ) : builderMode !== 'confluence' ? (
             <label className="ct-field">
               <span>
                 {builderMode === 'jira' || builderMode === 'incident'
@@ -1241,6 +1392,30 @@ export function ControlBuilderTab({
                 />
               </label>
             </>
+          ) : builderMode === 'access_review' ? (
+            <>
+              <label className="ct-field">
+                <span>Max Access Review Age (Days — R07 Freshness)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={365}
+                  value={builderAccessReviewMaxAgeDays}
+                  onChange={(e) => setBuilderAccessReviewMaxAgeDays(Number(e.target.value))}
+                />
+              </label>
+
+              <label className="ct-field">
+                <span>Max Records Cap</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={2000}
+                  value={builderMaxRecords}
+                  onChange={(e) => setBuilderMaxRecords(Number(e.target.value))}
+                />
+              </label>
+            </>
           ) : (
             <>
               <label className="ct-field">
@@ -1411,7 +1586,9 @@ export function ControlBuilderTab({
                 ? 'Declarative Cross-System Change Rules (R09–R14)'
                 : builderMode === 'confluence'
                   ? 'Declarative Confluence Policy Rules (R02 & R07)'
-                  : 'Declarative Incident Follow-Through Rules (R08, R02 & R06)'}
+                  : builderMode === 'access_review'
+                    ? 'Declarative System Access Review Rules (R07 & R01)'
+                    : 'Declarative Incident Follow-Through Rules (R08, R02 & R06)'}
           </span>
           <div className="ct-rule-list ct-mt-8">
             {activeDraftList.map((rule, idx) => (
@@ -1483,6 +1660,37 @@ export function ControlBuilderTab({
           </span>
         </label>
 
+        {/* Opt-In Scheduled Drift Monitoring (WP15A / F21) */}
+        <div className="ct-subbox ct-mt-12">
+          <span className="ct-kpi-label">
+            Continuous Monitoring — Scheduled Drift Detection (F21)
+          </span>
+          <label className="ct-check-inline ct-mt-8">
+            <input
+              type="checkbox"
+              checked={builderScheduledDriftEnabled}
+              onChange={(e) => setBuilderScheduledDriftEnabled(e.target.checked)}
+            />
+            <span>
+              Enable hourly scheduled drift checks (records a <code>drift_detected</code> audit
+              event if state worsens or new High/Critical findings appear; never auto-remediates)
+            </span>
+          </label>
+          {builderScheduledDriftEnabled && (
+            <div className="ct-form-grid ct-mt-8">
+              <label className="ct-field">
+                <span>Optional Jira Tracking Issue Key (e.g. SEC-1)</span>
+                <input
+                  type="text"
+                  value={builderDriftTrackingIssueKey}
+                  onChange={(e) => setBuilderDriftTrackingIssueKey(e.target.value)}
+                  placeholder="Optional Jira issue key for drift tracking"
+                />
+              </label>
+            </div>
+          )}
+        </div>
+
         {/* Builder Actions */}
         <div className="ct-btn-row ct-mt-16">
           {(builderMode === 'jira' || builderMode === 'incident') && (
@@ -1507,7 +1715,9 @@ export function ControlBuilderTab({
                 ? '2. Dry-Run Preview'
                 : builderMode === 'change'
                   ? '1. Dry-Run Against Ledger + Live Jira'
-                  : '1. Dry-Run Against Live Confluence'}
+                  : builderMode === 'access_review'
+                    ? '1. Dry-Run Against Access Review Ledger'
+                    : '1. Dry-Run Against Live Confluence'}
           </button>
           <button
             type="submit"
@@ -1522,7 +1732,9 @@ export function ControlBuilderTab({
                   ? '3. Save & Evaluate Control'
                   : builderMode === 'change'
                     ? '2. Save & Evaluate Cross-System Control'
-                    : '2. Save & Evaluate Policy Control'}
+                    : builderMode === 'access_review'
+                      ? '2. Save & Evaluate Access Review Control'
+                      : '2. Save & Evaluate Policy Control'}
           </button>
         </div>
       </form>

@@ -1,12 +1,12 @@
 /**
- * ControlTrace v3 — Start & Setup, Evidence Ledger & Audit Trail Tabs (WP14C-3)
+ * ControlTrace v3 — Start & Setup, Evidence Ledger & Audit Trail Tabs (WP15D-3)
  *
  * Exports three focused, self-contained tabs cleanly separated from `App.tsx`:
  * 1. `SetupTab`  — F01 three-path onboarding router + F12 declarative Sample Pack
  *                  installer, health check, golden verification & manifest reset.
- * 2. `LedgerTab` — F11 user-owned Evidence Ledger JSON batch importer, manual PR /
- *                  change editor (preserving four-outcome approval/check fidelity),
- *                  and record/ledger deletion.
+ * 2. `LedgerTab` — F11 & WP27 user-owned Evidence Ledger JSON + CSV batch importer,
+ *                  manual PR / change editor (preserving four-outcome approval/check
+ *                  fidelity), and record/ledger deletion.
  * 3. `AuditTab`  — F14 monthly-partitioned tenant audit trail with control filter
  *                  and JSON download/inline export.
  */
@@ -239,8 +239,8 @@ export function SetupTab({
             <span className="ct-pill ct-pill-warn">Cross-System · Evidence Ledger</span>
             <h3>3. Import Evidence</h3>
             <p className="ct-small ct-muted">
-              Paste pull-request or access-review JSON bundles (or enter records manually) to
-              cross-verify against live Jira tickets with transparent provenance and confidence.
+              Paste or upload pull-request or access-review JSON/CSV bundles (or connect live
+              Bitbucket Cloud) to cross-verify against live Jira tickets.
             </p>
             <button
               type="button"
@@ -553,7 +553,7 @@ export function SetupTab({
 }
 
 // ============================================================================
-// 2. LedgerTab (F11 User-Owned Evidence Ledger)
+// 2. LedgerTab (F11 & WP27 User-Owned Evidence Ledger — JSON & CSV)
 // ============================================================================
 
 export interface LedgerTabProps {
@@ -579,8 +579,10 @@ export function LedgerTab({
 }: LedgerTabProps): React.ReactElement {
   const [ledgerBusy, setLedgerBusy] = useState<'import' | 'manual' | 'delete' | null>(null);
   const [confirmDeleteLedgerId, setConfirmDeleteLedgerId] = useState<string | null>(null);
+  const [importFormat, setImportFormat] = useState<'json' | 'csv'>('json');
   const [importLedgerId, setImportLedgerId] = useState('auth-changes');
   const [importJsonText, setImportJsonText] = useState('');
+  const [importCsvText, setImportCsvText] = useState('');
 
   const [showManualForm, setShowManualForm] = useState(false);
   const [manualLedgerId, setManualLedgerId] = useState('auth-changes');
@@ -642,26 +644,88 @@ export function LedgerTab({
     setImportJsonText(JSON.stringify(example, null, 2));
   };
 
-  const handleImportLedgerJson = async (e: React.FormEvent) => {
+  const handleInsertExamplePrCsv = () => {
+    const projKey = workspace?.extensionProjectKey || workspace?.projects[0]?.key || 'KAN';
+    const now = new Date();
+    const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000).toISOString();
+    const twoHoursAgo = new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString();
+    setImportLedgerId('auth-changes-csv');
+    setImportCsvText(
+      [
+        'changeId,repository,title,changedPaths,linkedJiraKeys,approvals,checks,mergedAt',
+        `PR-301,identity-service,"Harden OAuth callback",auth/oauth/callback.ts,${projKey}-1,"priya-sec|security-reviewers|${twoHoursAgo}",ci-security:pass,${oneHourAgo}`,
+        `PR-302,identity-service,"Emergency fallback (0 approvals)",auth/login.ts,,none,ci-security:fail,${oneHourAgo}`,
+        `PR-303,identity-service,"Missing approval metadata (unknown)",auth/token.ts,${projKey}-1,,,${oneHourAgo}`,
+      ].join('\n')
+    );
+  };
+
+  const handleInsertExampleAccessReviewCsv = () => {
+    const recentIso = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString();
+    const staleIso = new Date(Date.now() - 140 * 24 * 60 * 60 * 1000).toISOString();
+    setImportLedgerId('quarterly-access-reviews');
+    setImportCsvText(
+      [
+        'kind,recordId,recordType,subject,occurredAt,reviewer,status',
+        `ledger,ar-prod-aws,access_review,prod-aws,${recentIso},secops-lead,completed`,
+        `ledger,ar-prod-db,access_review,prod-postgres,${staleIso},secops-lead,completed`,
+        `ledger,ar-okta-idp,access_review,okta-idp,${recentIso},,completed`,
+      ].join('\n')
+    );
+  };
+
+  const handleUploadLedgerFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === 'string' ? reader.result : '';
+      if (file.name.toLowerCase().endsWith('.csv')) {
+        setImportFormat('csv');
+        setImportCsvText(text);
+      } else {
+        setImportFormat('json');
+        setImportJsonText(text);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const handleImportLedgerBatch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!importLedgerId.trim() || !importJsonText.trim()) {
-      onBanner({ tone: 'warning', text: 'Provide both a ledger ID and JSON payload.' });
+    const rawText = importFormat === 'csv' ? importCsvText : importJsonText;
+    if (!importLedgerId.trim() || !rawText.trim()) {
+      onBanner({
+        tone: 'warning',
+        text: `Provide both a ledger ID and ${importFormat.toUpperCase()} payload.`,
+      });
       return;
     }
     setLedgerBusy('import');
-    const res = await callResolver<LedgerImportResult>('importLedgerJson', {
-      ledgerId: importLedgerId.trim(),
-      jsonText: importJsonText,
-      mode: 'imported',
-    });
+    const res =
+      importFormat === 'csv'
+        ? await callResolver<LedgerImportResult>('importLedgerCsv', {
+            ledgerId: importLedgerId.trim(),
+            csvText: importCsvText,
+            mode: 'imported',
+          })
+        : await callResolver<LedgerImportResult>('importLedgerJson', {
+            ledgerId: importLedgerId.trim(),
+            jsonText: importJsonText,
+            mode: 'imported',
+          });
     setLedgerBusy(null);
     if (!res.ok) {
-      onBanner({ tone: 'error', text: `Ledger import failed: ${res.error.message}` });
+      onBanner({
+        tone: 'error',
+        text: `Ledger ${importFormat.toUpperCase()} import failed: ${res.error.message}`,
+      });
       return;
     }
     onBanner({
       tone: 'success',
-      text: `Imported into "${res.data.ledgerId}": ${res.data.importedCount} created, ${res.data.updatedCount} updated (mode: imported).`,
+      text: `Imported ${importFormat.toUpperCase()} into "${res.data.ledgerId}": ${res.data.importedCount} created, ${res.data.updatedCount} updated (mode: imported).`,
     });
     await onReloadLedger(selectedLedgerFilter || undefined);
   };
@@ -849,9 +913,9 @@ export function LedgerTab({
           <div>
             <h2>User-Owned Evidence Ledger</h2>
             <p className="ct-small ct-muted">
-              Import PR / code change JSON bundles or enter records manually for cross-system
-              C2 verification against live Jira issues. Imported and manual evidence caps
-              control confidence at <strong>Moderate</strong> transparently.
+              Import PR / code change or quarterly access-review JSON/CSV bundles, or enter records
+              manually. Imported and manual evidence caps control confidence at{' '}
+              <strong>Moderate</strong> transparently.
             </p>
           </div>
           <div className="ct-btn-row">
@@ -876,7 +940,7 @@ export function LedgerTab({
           <p className="ct-muted">Loading evidence ledgers...</p>
         ) : ledgers.length === 0 ? (
           <p className="ct-muted ct-small">
-            No evidence ledgers yet. Import a JSON batch or add a manual change record below.
+            No evidence ledgers yet. Import a JSON/CSV batch or add a manual change record below.
           </p>
         ) : (
           <div className="ct-chip-row">
@@ -1150,23 +1214,63 @@ export function LedgerTab({
         </form>
       )}
 
-      {/* JSON Batch Importer */}
-      <form className="ct-card" onSubmit={(e) => void handleImportLedgerJson(e)}>
+      {/* JSON / CSV Batch Importer (F11 / WP27) */}
+      <form className="ct-card" onSubmit={(e) => void handleImportLedgerBatch(e)}>
         <div className="ct-card-head">
           <div>
-            <h3>Import Evidence JSON Batch</h3>
+            <h3>Import Evidence Batch (JSON or CSV)</h3>
             <p className="ct-small ct-muted">
-              Paste a JSON array of PR/change objects (or <code>{'{ "records": [...] }'}</code>).
-              Invalid batches are rejected atomically before writing.
+              Paste or upload a JSON array or RFC-4180 CSV of pull requests (C2) or system access
+              reviews (C5). Invalid batches are rejected atomically with row-level errors before
+              writing.
             </p>
           </div>
-          <button
-            type="button"
-            className="ct-btn ct-btn-secondary ct-btn-xs"
-            onClick={handleInsertExamplePrBatch}
-          >
-            Insert Editable Example JSON
-          </button>
+          <div className="ct-btn-row">
+            <button
+              type="button"
+              className={`ct-btn ct-btn-xs ${
+                importFormat === 'json' ? 'ct-btn-primary' : 'ct-btn-secondary'
+              }`}
+              onClick={() => setImportFormat('json')}
+            >
+              JSON Format
+            </button>
+            <button
+              type="button"
+              className={`ct-btn ct-btn-xs ${
+                importFormat === 'csv' ? 'ct-btn-primary' : 'ct-btn-secondary'
+              }`}
+              onClick={() => setImportFormat('csv')}
+            >
+              CSV Format
+            </button>
+            {importFormat === 'json' ? (
+              <button
+                type="button"
+                className="ct-btn ct-btn-secondary ct-btn-xs"
+                onClick={handleInsertExamplePrBatch}
+              >
+                Insert Example PR JSON
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary ct-btn-xs"
+                  onClick={handleInsertExamplePrCsv}
+                >
+                  Insert PR CSV
+                </button>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary ct-btn-xs"
+                  onClick={handleInsertExampleAccessReviewCsv}
+                >
+                  Insert C5 Access Review CSV
+                </button>
+              </>
+            )}
+          </div>
         </div>
 
         <div className="ct-form-grid">
@@ -1177,28 +1281,59 @@ export function LedgerTab({
               required
               value={importLedgerId}
               onChange={(e) => setImportLedgerId(e.target.value)}
-              placeholder="auth-changes"
+              placeholder={
+                importFormat === 'csv' ? 'quarterly-access-reviews' : 'auth-changes'
+              }
             />
           </label>
 
-          <label className="ct-field ct-field-full">
-            <span>JSON Payload</span>
-            <textarea
-              rows={7}
-              value={importJsonText}
-              onChange={(e) => setImportJsonText(e.target.value)}
-              placeholder='[{"changeId":"PR-101","repository":"identity-service","title":"...","changedPaths":["auth/login.ts"],"linkedJiraKeys":["KAN-1"],"approvals":[]}]'
+          <label className="ct-field">
+            <span>Upload .json or .csv File (optional)</span>
+            <input
+              type="file"
+              accept=".json,.csv,.txt,application/json,text/csv"
+              onChange={handleUploadLedgerFile}
             />
           </label>
+
+          {importFormat === 'json' ? (
+            <label className="ct-field ct-field-full">
+              <span>JSON Payload</span>
+              <textarea
+                rows={7}
+                value={importJsonText}
+                onChange={(e) => setImportJsonText(e.target.value)}
+                placeholder='[{"changeId":"PR-101","repository":"identity-service","title":"...","changedPaths":["auth/login.ts"],"linkedJiraKeys":["KAN-1"],"approvals":[]}]'
+              />
+            </label>
+          ) : (
+            <label className="ct-field ct-field-full">
+              <span>
+                CSV Payload (approvals: blank = unknown, <code>none</code> = 0 approvals, or{' '}
+                <code>user|group|isoTime</code>)
+              </span>
+              <textarea
+                rows={7}
+                value={importCsvText}
+                onChange={(e) => setImportCsvText(e.target.value)}
+                placeholder="kind,recordId,recordType,subject,occurredAt,reviewer,status"
+              />
+            </label>
+          )}
         </div>
 
         <div className="ct-btn-row ct-mt-12">
           <button
             type="submit"
             className="ct-btn ct-btn-primary"
-            disabled={ledgerBusy !== null || !importJsonText.trim()}
+            disabled={
+              ledgerBusy !== null ||
+              !(importFormat === 'csv' ? importCsvText.trim() : importJsonText.trim())
+            }
           >
-            {ledgerBusy === 'import' ? 'Importing...' : 'Validate & Import JSON'}
+            {ledgerBusy === 'import'
+              ? 'Importing...'
+              : `Validate & Import ${importFormat.toUpperCase()}`}
           </button>
         </div>
       </form>

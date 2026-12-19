@@ -848,7 +848,7 @@ test('resolvers enforce cloudId tenant isolation, redact secrets on error, degra
   assert.ok(registeredKeys.includes('getSamplePackHealth'));
   assert.ok(registeredKeys.includes('installSamplePack'));
   assert.ok(registeredKeys.includes('resetSamplePack'));
-  assert.equal(registeredKeys.length, 38);
+  assert.equal(registeredKeys.length, 44);
 });
 
 // ============================================================================

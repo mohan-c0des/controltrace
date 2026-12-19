@@ -14,6 +14,15 @@ modules:
       title: ControlTrace Findings
       icon: https://developer.atlassian.com/platform/forge/images/issue-panel-icon.svg
 
+  confluence:contentBylineItem:
+    - key: controltrace-policy-byline
+      resource: main
+      resolver:
+        function: resolver
+      title: ControlTrace
+      tooltip: View ControlTrace security controls linked to this policy page
+      icon: https://developer.atlassian.com/platform/forge/images/issue-panel-icon.svg
+      
   trigger:
     - key: stale-evidence-trigger
       function: stale-ev-trigger
@@ -21,6 +30,11 @@ modules:
         - avi:jira:updated:issue
         - avi:jira:created:issuelink
         - avi:jira:deleted:issuelink
+
+  scheduledTrigger:
+    - key: scheduled-drift-trigger
+      function: sched-drift-trig
+      interval: hour
 
   consumer:
     - key: controltrace-jobs-consumer
@@ -186,6 +200,8 @@ modules:
       handler: index.rovoConfirmRepairPlan
     - key: stale-ev-trigger
       handler: index.staleEvidenceTrigger
+    - key: sched-drift-trig
+      handler: index.scheduledDriftTrigger
 
 resources:
   - key: main
@@ -205,6 +221,10 @@ permissions:
   content:
     styles:
       - 'unsafe-inline'
+  external:
+    fetch:
+      backend:
+        - address: https://api.bitbucket.org
 
 app:
   runtime:

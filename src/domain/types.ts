@@ -279,6 +279,10 @@ export interface Control {
   allowEmptyPopulation: boolean;
   /** Maximum ratio of unknown results before state drops to `insufficient_evidence` (default 0.1). */
   unknownThresholdRatio?: number;
+  /** Opt-in periodic scheduled drift monitoring (P2 F21). */
+  scheduledDriftEnabled?: boolean;
+  /** Optional Jira issue key to comment on when scheduled drift is detected (F21). */
+  driftTrackingIssueKey?: string;
   createdAt: string;
   updatedAt: string;
   version: number;

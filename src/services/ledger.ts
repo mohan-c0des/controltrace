@@ -32,6 +32,7 @@ import {
   ServiceValidationError,
   type ClockFn,
 } from './core';
+import { parseLedgerCsv } from './ledgerCsv';
 
 // ============================================================================
 // 1. Constants & Strict Zod Validation Schemas (Defense-in-Depth Layer 5)
@@ -568,6 +569,36 @@ export class LedgerService {
         record: x.record,
       })),
     };
+  }
+
+  /**
+   * Parse and atomically import a CSV batch of PR/change or generic ledger
+   * records (e.g. C5 access reviews) into a named ledger (WP15B / WP27).
+   */
+  public async importCsv(
+    params: {
+      ledgerId: string;
+      csvText: string;
+      mode?: 'imported' | 'manual';
+    },
+    actor: string
+  ): Promise<LedgerImportResult> {
+    const parsed = parseLedgerCsv(params.csvText);
+    if (!parsed.ok) {
+      const issues = parsed.issues.map((i) => i.message);
+      throw new ServiceValidationError(
+        `CSV import rejected (${issues.length} issue(s)): ${issues[0] ?? 'Invalid CSV.'}`,
+        issues
+      );
+    }
+    return this.importJson(
+      {
+        ledgerId: params.ledgerId,
+        jsonText: JSON.stringify(parsed.records),
+        mode: params.mode ?? 'imported',
+      },
+      actor
+    );
   }
 
   /**

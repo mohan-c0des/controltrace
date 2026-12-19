@@ -154,6 +154,8 @@ export interface CreateControlInput {
   exceptionPolicy?: Partial<ExceptionPolicy>;
   allowEmptyPopulation?: boolean;
   unknownThresholdRatio?: number;
+  scheduledDriftEnabled?: boolean;
+  driftTrackingIssueKey?: string;
 }
 
 export interface UpdateControlInput {
@@ -169,6 +171,8 @@ export interface UpdateControlInput {
   exceptionPolicy?: Partial<ExceptionPolicy>;
   allowEmptyPopulation?: boolean;
   unknownThresholdRatio?: number;
+  scheduledDriftEnabled?: boolean;
+  driftTrackingIssueKey?: string;
 }
 
 function generateControlId(name: string, nowIso: string): string {
@@ -284,6 +288,8 @@ export class ControlService {
       },
       allowEmptyPopulation: input.allowEmptyPopulation ?? false,
       unknownThresholdRatio: input.unknownThresholdRatio,
+      scheduledDriftEnabled: input.scheduledDriftEnabled ?? false,
+      driftTrackingIssueKey: input.driftTrackingIssueKey?.trim() || undefined,
       createdAt: timestamp,
       updatedAt: timestamp,
       version: 1,
@@ -354,6 +360,12 @@ export class ControlService {
         patch.allowEmptyPopulation ?? existing.allowEmptyPopulation,
       unknownThresholdRatio:
         patch.unknownThresholdRatio ?? existing.unknownThresholdRatio,
+      scheduledDriftEnabled:
+        patch.scheduledDriftEnabled ?? existing.scheduledDriftEnabled,
+      driftTrackingIssueKey:
+        patch.driftTrackingIssueKey !== undefined
+          ? patch.driftTrackingIssueKey.trim() || undefined
+          : existing.driftTrackingIssueKey,
       updatedAt: timestamp,
       version: existing.version + 1,
     };

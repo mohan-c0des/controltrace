@@ -12,6 +12,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { view } from '@forge/bridge';
 import { IssuePanel } from './IssuePanel';
+import { ConfluenceByline } from './ConfluenceByline';
+import { ConnectionsTab } from './ConnectionsTab';
 import {
   CoverageDashboard,
   filterCoverageControls,
@@ -45,14 +47,18 @@ import {
 } from './types';
 
 // ============================================================================
-// 1. Context-Aware Forge Surface Router (`jira:issuePanel` vs `jira:projectPage`)
+// 1. Context-Aware Forge Surface Router (`jira:issuePanel`, `confluence:contentBylineItem`, `jira:projectPage`)
 // ============================================================================
 
 export function App(): React.ReactElement {
-  const [surface, setSurface] = useState<'loading' | 'issuePanel' | 'projectPage'>('loading');
+  const [surface, setSurface] = useState<
+    'loading' | 'issuePanel' | 'confluenceByline' | 'projectPage'
+  >('loading');
   const [panelContext, setPanelContext] = useState<{
     issueKey?: string;
     projectKey?: string;
+    pageId?: string;
+    spaceKey?: string;
   }>({});
 
   useEffect(() => {
@@ -66,15 +72,25 @@ export function App(): React.ReactElement {
         const extType = ctx?.extension?.type ?? '';
         const issueKey = ctx?.extension?.issue?.key;
         const projectKey = ctx?.extension?.project?.key;
+        const pageId = ctx?.extension?.content?.id;
+        const spaceKey = ctx?.extension?.space?.key;
 
         const isIssuePanel =
           moduleKey === 'controltrace-issue-panel' ||
           extType === 'jira:issuePanel' ||
           (Boolean(issueKey) && extType !== 'jira:projectPage');
 
+        const isConfluenceByline =
+          moduleKey === 'controltrace-policy-byline' ||
+          extType === 'confluence:contentBylineItem' ||
+          (Boolean(pageId) && !issueKey && extType !== 'jira:projectPage');
+
         if (isIssuePanel) {
           setPanelContext({ issueKey, projectKey });
           setSurface('issuePanel');
+        } else if (isConfluenceByline) {
+          setPanelContext({ pageId, spaceKey });
+          setSurface('confluenceByline');
         } else {
           setSurface('projectPage');
         }
@@ -110,6 +126,15 @@ export function App(): React.ReactElement {
       <IssuePanel
         issueKey={panelContext.issueKey}
         projectKey={panelContext.projectKey}
+      />
+    );
+  }
+
+  if (surface === 'confluenceByline') {
+    return (
+      <ConfluenceByline
+        pageId={panelContext.pageId}
+        spaceKey={panelContext.spaceKey}
       />
     );
   }
@@ -646,6 +671,13 @@ function ProjectPageApp(): React.ReactElement {
         >
           Audit Trail
         </button>
+        <button
+          type="button"
+          className={`ct-tab ${activeTab === 'connections' ? 'ct-tab-active' : ''}`}
+          onClick={() => setActiveTab('connections')}
+        >
+          Connections
+        </button>
       </nav>
 
       {/* TAB 0: START & SAMPLE PACK SETUP */}
@@ -785,6 +817,9 @@ function ProjectPageApp(): React.ReactElement {
                             {item.control.name}
                           </button>
                           <span className="ct-version-tag">v{item.control.version}</span>
+                          {item.control.scheduledDriftEnabled && (
+                            <span className="ct-pill ct-pill-pass">Hourly Drift</span>
+                          )}
                           {item.staleMarker && (
                             <span
                               className="ct-pill ct-pill-warn"
@@ -906,6 +941,11 @@ function ProjectPageApp(): React.ReactElement {
           onReloadAudit={loadAudit}
           onBanner={setBanner}
         />
+      )}
+
+      {/* TAB 6: CONNECTIONS & LIVE BITBUCKET CLOUD (F22) */}
+      {activeTab === 'connections' && (
+        <ConnectionsTab workspace={workspace} onBanner={setBanner} />
       )}
     </div>
   );

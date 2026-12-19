@@ -1,14 +1,15 @@
 /**
- * ControlTrace v3 — Control Detail Tab (WP14C-4)
+ * ControlTrace v3 — Control Detail Tab (WP15D-4)
  *
  * Self-contained Control Detail workspace combining:
  * - Historical Snapshot (F10), Stale-Evidence (F18), and Truncation (F04) banners
  * - Separate State, Evidence Confidence, and Priority cards + Plain-Language Rules
+ * - Scheduled Drift Monitor badge (F21)
  * - Scope Mapping, Evidence Quality & Expandable Rule Checklist (`RuleChecklist`)
  * - Before/After Recheck Diff (F10) & Rovo/MCP Contract Parity Inspector
- * - Two-Step Confirmed Remediation Studio (F08)
+ * - Two-Step Confirmed Remediation Studio (F08) with `CREATE_ISSUES` permission guard (F15)
  * - Confluence Evidence Report + Offline Markdown / Printable Fallback (F09)
- * - Findings Table with Inline Triage (F07) & Slide-Over Evidence Drawer (F06)
+ * - Findings Table with Inline Triage (F07), Bulk Triage by Rule (WP27) & Evidence Drawer (F06)
  * - Control Exceptions Lifecycle (F13) & Evaluation History (F10)
  */
 
@@ -85,6 +86,15 @@ export function ControlDetailTab({
   const [triageOwner, setTriageOwner] = useState('');
   const [triageBusy, setTriageBusy] = useState(false);
 
+  // Bulk Finding Triage by Rule (WP15B / WP27)
+  const [showBulkTriage, setShowBulkTriage] = useState(false);
+  const [bulkRuleId, setBulkRuleId] = useState('');
+  const [bulkDecision, setBulkDecision] = useState<TriageDecisionKind>('confirm');
+  const [bulkReason, setBulkReason] = useState('');
+  const [bulkExpiresAt, setBulkExpiresAt] = useState(() => defaultFutureDate(14));
+  const [bulkOwner, setBulkOwner] = useState('');
+  const [bulkBusy, setBulkBusy] = useState(false);
+
   // Exception Lifecycle (F13)
   const [showExceptionForm, setShowExceptionForm] = useState(false);
   const [exRecordIds, setExRecordIds] = useState('');
@@ -120,6 +130,8 @@ export function ControlDetailTab({
     setMarkdownReport(null);
     setToolParityJson(null);
     setTriageTargetKey(null);
+    setShowBulkTriage(false);
+    setBulkRuleId('');
     setShowExceptionForm(false);
     setShowRepairStudio(false);
     setDraftPlan(null);
@@ -174,6 +186,19 @@ export function ControlDetailTab({
       },
     };
   }, [controlDetail, inspectedRecordId]);
+
+  const distinctFindingRules = useMemo(() => {
+    const map = new Map<string, { ruleId: string; ruleType: string; count: number }>();
+    for (const f of controlDetail?.latestEvaluation?.findings ?? []) {
+      const existing = map.get(f.ruleId);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        map.set(f.ruleId, { ruleId: f.ruleId, ruleType: f.ruleType, count: 1 });
+      }
+    }
+    return Array.from(map.values());
+  }, [controlDetail?.latestEvaluation?.findings]);
 
   // --------------------------------------------------------------------------
   // Action Handlers
@@ -309,6 +334,55 @@ export function ControlDetailTab({
       text: 'Triage decision cleared. Run Live Recheck to re-evaluate the finding.',
     });
     await onReloadDetail(controlDetail.control.id, viewingEvaluationId ?? undefined);
+  };
+
+  const handleBulkTriage = async (andRecheck: boolean) => {
+    if (!controlDetail || !controlDetail.latestEvaluation) return;
+    setBulkBusy(true);
+    const payload: Record<string, unknown> = {
+      controlId: controlDetail.control.id,
+      decision: bulkDecision,
+      evaluationId: controlDetail.latestEvaluation.id,
+    };
+    if (bulkRuleId.trim()) payload.ruleId = bulkRuleId.trim();
+    if (bulkReason.trim()) payload.reason = bulkReason.trim();
+    if (bulkDecision === 'accept_risk' && bulkExpiresAt.trim()) {
+      payload.expiresAt = bulkExpiresAt.trim();
+    }
+    if (bulkOwner.trim()) payload.owner = bulkOwner.trim();
+
+    const res = await callResolver<{
+      controlId: string;
+      totalTargeted: number;
+      succeededCount: number;
+      failed: { findingKey: string; error: string }[];
+    }>('bulkTriageFindings', payload);
+    setBulkBusy(false);
+
+    if (!res.ok) {
+      onBanner({ tone: 'error', text: `Bulk triage failed: ${res.error.message}` });
+      return;
+    }
+
+    setShowBulkTriage(false);
+    const failNote =
+      res.data.failed.length > 0
+        ? ` (${res.data.failed.length} failed: ${res.data.failed[0]?.error ?? 'validation error'})`
+        : '';
+
+    if (andRecheck && res.data.succeededCount > 0) {
+      onBanner({
+        tone: res.data.failed.length > 0 ? 'warning' : 'info',
+        text: `Bulk-triaged ${res.data.succeededCount} of ${res.data.totalTargeted} finding(s)${failNote}. Running live Recheck...`,
+      });
+      await onRunEvaluation(controlDetail.control.id);
+    } else {
+      onBanner({
+        tone: res.data.failed.length > 0 ? 'warning' : 'success',
+        text: `Bulk-triaged ${res.data.succeededCount} of ${res.data.totalTargeted} finding(s)${failNote}. Click Run Live Recheck to apply.`,
+      });
+      await onReloadDetail(controlDetail.control.id, viewingEvaluationId ?? undefined);
+    }
   };
 
   const openExceptionFormPrefilled = () => {
@@ -532,6 +606,10 @@ export function ControlDetailTab({
     );
   }
 
+  const missingJiraCreatePermission =
+    Boolean(draftPlan?.actions.some((a) => a.actionType === 'jira_issue')) &&
+    workspace?.permissions?.CREATE_ISSUES === false;
+
   return (
     <section className="ct-section">
       {/* Slide-Over Evidence Inspection Drawer (F06) */}
@@ -612,6 +690,14 @@ export function ControlDetailTab({
             <div className="ct-control-title-row">
               <h2>{controlDetail.control.name}</h2>
               <span className="ct-version-tag">v{controlDetail.control.version}</span>
+              {controlDetail.control.scheduledDriftEnabled && (
+                <span className="ct-pill ct-pill-pass">
+                  Hourly Drift Monitor
+                  {controlDetail.control.driftTrackingIssueKey
+                    ? ` · ${controlDetail.control.driftTrackingIssueKey}`
+                    : ''}
+                </span>
+              )}
             </div>
             <p className="ct-muted">{controlDetail.control.statement}</p>
           </div>
@@ -816,7 +902,7 @@ export function ControlDetailTab({
         </div>
       )}
 
-      {/* Two-Step Confirmed Remediation Studio (F08) */}
+      {/* Two-Step Confirmed Remediation Studio (F08 + F15 Permission Guard) */}
       {showRepairStudio && controlDetail.latestEvaluation && (
         <div className="ct-card ct-plan-box">
           <div className="ct-card-head">
@@ -986,11 +1072,23 @@ export function ControlDetailTab({
                     </strong>
                   </label>
 
+                  {missingJiraCreatePermission && (
+                    <div className="ct-banner ct-banner-error ct-mt-8">
+                      <strong>Create Issues permission missing:</strong> Your Jira account does
+                      not have <code>CREATE_ISSUES</code> permission in this project.
+                      Confirmation is disabled until permission is granted.
+                    </div>
+                  )}
+
                   <div className="ct-btn-row ct-mt-12">
                     <button
                       type="button"
                       className="ct-btn ct-btn-primary"
-                      disabled={!confirmChecked || repairBusy !== null}
+                      disabled={
+                        !confirmChecked ||
+                        repairBusy !== null ||
+                        missingJiraCreatePermission
+                      }
                       onClick={() => void handleConfirmRepairPlan()}
                     >
                       {repairBusy === 'confirm'
@@ -1260,21 +1358,143 @@ export function ControlDetailTab({
         </div>
       )}
 
-      {/* Findings Table with Evidence Drawer Trigger (F06) & Inline Triage (F07) */}
+      {/* Findings Table with Evidence Drawer Trigger (F06), Bulk Triage (WP27) & Inline Triage (F07) */}
       {controlDetail.latestEvaluation && (
         <div className="ct-card">
           <div className="ct-card-head">
             <h3>Findings ({controlDetail.latestEvaluation.findings.length})</h3>
             {controlDetail.latestEvaluation.findings.length > 0 && (
-              <button
-                type="button"
-                className="ct-btn ct-btn-secondary"
-                onClick={() => setShowRepairStudio(true)}
-              >
-                Draft Jira Remediation
-              </button>
+              <div className="ct-btn-row">
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary"
+                  onClick={() => {
+                    setBulkOwner((prev) => prev || workspace?.actor.displayName || '');
+                    setShowBulkTriage((prev) => !prev);
+                  }}
+                >
+                  {showBulkTriage ? 'Hide Bulk Triage' : 'Bulk Triage by Rule'}
+                </button>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary"
+                  onClick={() => setShowRepairStudio(true)}
+                >
+                  Draft Jira Remediation
+                </button>
+              </div>
             )}
           </div>
+
+          {showBulkTriage && controlDetail.latestEvaluation.findings.length > 0 && (
+            <div className="ct-inline-panel ct-mt-8" style={{ marginBottom: 12 }}>
+              <div className="ct-bold">Bulk Triage Findings (WP27)</div>
+              <p className="ct-small ct-muted ct-mt-4">
+                Apply a single human triage decision across all findings for a specific rule (or
+                every finding in this evaluation). Each finding records its own evidence hash and
+                audit event.
+              </p>
+              <div className="ct-form-grid ct-mt-8">
+                <label className="ct-field">
+                  <span>Target Rule</span>
+                  <select
+                    value={bulkRuleId}
+                    onChange={(e) => setBulkRuleId(e.target.value)}
+                  >
+                    <option value="">
+                      All findings ({controlDetail.latestEvaluation.findings.length})
+                    </option>
+                    {distinctFindingRules.map((r) => (
+                      <option key={r.ruleId} value={r.ruleId}>
+                        {r.ruleId} ({r.ruleType}) — {r.count} finding{r.count === 1 ? '' : 's'}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="ct-field">
+                  <span>Triage Decision</span>
+                  <select
+                    value={bulkDecision}
+                    onChange={(e) => setBulkDecision(e.target.value as TriageDecisionKind)}
+                  >
+                    {(Object.keys(TRIAGE_LABELS) as TriageDecisionKind[]).map((kind) => (
+                      <option key={kind} value={kind}>
+                        {TRIAGE_LABELS[kind]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                {bulkDecision === 'accept_risk' && (
+                  <label className="ct-field">
+                    <span>Expiry Date (required)</span>
+                    <input
+                      type="date"
+                      value={bulkExpiresAt}
+                      onChange={(e) => setBulkExpiresAt(e.target.value)}
+                    />
+                  </label>
+                )}
+
+                {(bulkDecision === 'assign_owner' || bulkDecision === 'accept_risk') && (
+                  <label className="ct-field">
+                    <span>
+                      Owner {bulkDecision === 'assign_owner' ? '(required)' : '(optional)'}
+                    </span>
+                    <input
+                      type="text"
+                      value={bulkOwner}
+                      onChange={(e) => setBulkOwner(e.target.value)}
+                      placeholder="Owner name or account"
+                    />
+                  </label>
+                )}
+
+                <label className="ct-field ct-field-full">
+                  <span>
+                    Reason / Justification{' '}
+                    {bulkDecision === 'accept_risk' || bulkDecision === 'false_positive'
+                      ? '(required)'
+                      : '(optional)'}
+                  </span>
+                  <input
+                    type="text"
+                    value={bulkReason}
+                    onChange={(e) => setBulkReason(e.target.value)}
+                    placeholder="Reason applied to all targeted findings..."
+                  />
+                </label>
+              </div>
+
+              <div className="ct-btn-row ct-mt-8">
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-primary ct-btn-xs"
+                  disabled={bulkBusy}
+                  onClick={() => void handleBulkTriage(true)}
+                >
+                  {bulkBusy ? 'Applying...' : 'Apply Bulk Triage & Recheck'}
+                </button>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary ct-btn-xs"
+                  disabled={bulkBusy}
+                  onClick={() => void handleBulkTriage(false)}
+                >
+                  Apply Only
+                </button>
+                <button
+                  type="button"
+                  className="ct-btn-link"
+                  onClick={() => setShowBulkTriage(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
           {controlDetail.latestEvaluation.findings.length === 0 ? (
             <p className="ct-muted">No failing or unknown checks in the latest evaluation.</p>
           ) : (

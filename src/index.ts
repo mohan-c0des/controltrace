@@ -14,7 +14,7 @@
  */
 
 import Resolver from '@forge/resolver';
-import api, { assumeTrustedRoute } from '@forge/api';
+import api, { assumeTrustedRoute, fetch as forgeFetch } from '@forge/api';
 import { kvs } from '@forge/kvs';
 import { Queue } from '@forge/events';
 
@@ -31,10 +31,15 @@ import {
   type ForgeConfluenceApiLike,
 } from './integrations/confluenceClient';
 import {
+  createForgeBitbucketTransport,
+  type ForgeFetchLike,
+} from './integrations/bitbucketClient';
+import {
   createForgeKvStore,
   type ForgeKvsLike,
 } from './storage/keys';
 import { createRepositories } from './storage/repo';
+import type { SecretKvStore } from './services/bitbucket';
 import {
   CONTROLTRACE_JOBS_QUEUE_KEY,
   createForgeQueueDispatcher,
@@ -56,6 +61,7 @@ import {
   rovoListControls,
 } from './rovo/actions';
 import { createStaleEvidenceHandler } from './triggers/staleEvidence';
+import { handleScheduledDriftTrigger } from './triggers/scheduledDrift';
 
 // Instantiate Forge KVS and Queue wrappers once at module level per Forge best practices.
 const kvStore = createForgeKvStore(kvs as unknown as ForgeKvsLike);
@@ -76,6 +82,10 @@ const confluenceTransport = createForgeConfluenceTransport({
   authMode: 'asUser',
 });
 
+const bitbucketTransport = createForgeBitbucketTransport(
+  forgeFetch as unknown as ForgeFetchLike
+);
+
 /**
  * Build tenant-scoped resolver dependencies from the verified Forge context.
  */
@@ -92,6 +102,9 @@ function createForgeResolverDeps(context: ForgeResolverContext): ResolverDeps {
     actorAccountId,
     siteBaseUrl,
     repos: createRepositories(kvStore, siteId),
+    kvStore,
+    secretStore: kvs as unknown as SecretKvStore,
+    bitbucketTransport,
     jiraClient: new JiraClient({
       transport: jiraTransport,
       siteBaseUrl,
@@ -120,6 +133,9 @@ export { queueHandler };
 
 /** Exported Forge Jira product trigger handler (`index.staleEvidenceTrigger`). */
 export const staleEvidenceTrigger = createStaleEvidenceHandler({ kvStore });
+
+/** Exported Forge scheduled drift trigger handler (`index.scheduledDriftTrigger`). */
+export const scheduledDriftTrigger = handleScheduledDriftTrigger;
 
 /** Exported Forge Rovo Agent & Atlassian MCP (`rovo:mcp`) action handlers. */
 export {

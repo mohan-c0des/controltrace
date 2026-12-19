@@ -1,5 +1,5 @@
 /**
- * ControlTrace v3 — Forge Custom UI Resolver Layer (WP07A)
+ * ControlTrace v3 — Forge Custom UI Resolver Layer (WP07A–WP15C-2)
  *
  * Exposes all tenant-scoped backend operations for the Custom UI (and shared
  * read-only tool parity) with Defense-in-Depth Layers 2, 4, 5, 8, and 9:
@@ -7,7 +7,7 @@
  * - Strict Zod validation on every incoming payload.
  * - Secret-redacted, typed `{ ok: true, data } | { ok: false, error }` envelopes.
  * - Zero top-level Forge runtime imports so Node integration tests run cleanly
- *   using `InMemoryKvStore` + mock `JiraTransport` + `InMemoryEvaluationQueue`,
+ *   using `InMemoryKvStore` + mock transports + `InMemoryEvaluationQueue`,
  *   while `src/index.ts` binds the exact same definitions to `@forge/resolver`.
  */
 
@@ -33,6 +33,7 @@ import {
   type ConfluenceMetadataBundle,
   type PublishedConfluencePageResult,
 } from '../adapters/confluence';
+import type { BitbucketCapabilityReport } from '../adapters/bitbucket';
 import {
   describeRuleNode,
   diffEvaluations,
@@ -65,7 +66,8 @@ import type {
   ConfluenceClient,
   ConfluenceSpaceDto,
 } from '../integrations/confluenceClient';
-import { StorageError } from '../storage/keys';
+import type { BitbucketTransport } from '../integrations/bitbucketClient';
+import { StorageError, type KvStore } from '../storage/keys';
 import type {
   ConfluenceEvidencePageLink,
   ControlTraceRepositories,
@@ -107,6 +109,12 @@ import {
   type PackResetResult,
 } from '../services/pack';
 import {
+  BitbucketConnectionService,
+  type BitbucketConnectionView,
+  type SaveBitbucketConnectionInput,
+  type SecretKvStore,
+} from '../services/bitbucket';
+import {
   createToolHandlers,
   type StoredDraftPlan,
   type ToolDataProvider,
@@ -123,6 +131,8 @@ export interface ForgeResolverContext {
   extension?: {
     project?: { id?: string; key?: string };
     issue?: { id?: string; key?: string };
+    content?: { id?: string };
+    space?: { id?: string; key?: string };
   };
 }
 
@@ -147,6 +157,9 @@ export interface ResolverDeps {
   actorAccountId: string;
   siteBaseUrl?: string;
   repos: ControlTraceRepositories;
+  kvStore?: KvStore;
+  secretStore?: SecretKvStore;
+  bitbucketTransport?: BitbucketTransport;
   jiraClient?: JiraClient;
   confluenceClient?: ConfluenceClient;
   queue?: EvaluationQueueDispatcher;
@@ -332,6 +345,8 @@ const CreateControlInputSchema = z.object({
   exceptionPolicy: ExceptionPolicyPatchSchema.optional(),
   allowEmptyPopulation: z.boolean().optional(),
   unknownThresholdRatio: z.number().min(0).max(1).optional(),
+  scheduledDriftEnabled: z.boolean().optional(),
+  driftTrackingIssueKey: z.string().trim().max(40).optional(),
 });
 
 const UpdateControlInputSchema = z.object({
@@ -348,6 +363,8 @@ const UpdateControlInputSchema = z.object({
     exceptionPolicy: ExceptionPolicyPatchSchema.optional(),
     allowEmptyPopulation: z.boolean().optional(),
     unknownThresholdRatio: z.number().min(0).max(1).optional(),
+    scheduledDriftEnabled: z.boolean().optional(),
+    driftTrackingIssueKey: z.string().trim().max(40).optional(),
   }),
 });
 
@@ -475,6 +492,29 @@ const ImportLedgerJsonInputSchema = z.object({
   mode: z.enum(['imported', 'manual']).optional(),
 });
 
+const ImportLedgerCsvInputSchema = z.object({
+  ledgerId: SafeIdSchema,
+  csvText: z.string().min(1, 'CSV payload cannot be empty.'),
+  mode: z.enum(['imported', 'manual']).optional(),
+});
+
+const BulkTriageFindingsInputSchema = z.object({
+  controlId: SafeIdSchema,
+  ruleId: SafeIdSchema.optional(),
+  findingKeys: z.array(SafeIdSchema).max(200).optional(),
+  decision: z.enum([
+    'confirm',
+    'accept_risk',
+    'false_positive',
+    'request_evidence',
+    'assign_owner',
+  ]),
+  reason: z.string().trim().max(1000).optional(),
+  expiresAt: z.string().trim().max(40).optional(),
+  owner: z.string().trim().max(120).optional(),
+  evaluationId: SafeIdSchema.optional(),
+});
+
 const UpsertManualLedgerRecordInputSchema = z.object({
   ledgerId: SafeIdSchema,
   record: z.record(z.string(), z.unknown()),
@@ -522,6 +562,31 @@ const ExportMarkdownEvidenceInputSchema = z.object({
   controlId: SafeIdSchema,
   evaluationId: SafeIdSchema.optional(),
 });
+
+const SaveBitbucketConnectionInputSchema = z.object({
+  enabled: z.boolean(),
+  workspace: z.string().trim().max(100),
+  repositories: z.array(z.string().trim().min(1).max(100)).max(50).default([]),
+  reviewerGroup: z.string().trim().max(100).optional(),
+  securityReviewers: z.array(z.string().trim().min(1).max(120)).max(100).optional(),
+  windowDays: z.number().int().min(1).max(365).optional(),
+  accessToken: z.string().max(500).optional(),
+  clearToken: z.boolean().optional(),
+});
+
+const TestBitbucketConnectionInputSchema = z
+  .object({
+    workspace: z.string().trim().max(100).optional(),
+    repositories: z.array(z.string().trim().min(1).max(100)).max(50).optional(),
+    accessToken: z.string().max(500).optional(),
+  })
+  .default({});
+
+const GetConfluencePolicyControlsInputSchema = z
+  .object({
+    pageId: z.string().trim().min(1).max(64).optional(),
+  })
+  .default({});
 
 // ============================================================================
 // 3. View-Model Output Types
@@ -613,6 +678,34 @@ export interface IssuePanelFindingsData {
   totalFindings: number;
   actionableFindings: number;
   evaluatedControlCount: number;
+  disclaimer: string;
+}
+
+export interface ConfluenceBylineControlItem {
+  controlId: string;
+  controlName: string;
+  controlStatement: string;
+  severity: Control['severity'];
+  version: number;
+  matchKind: 'policy_source' | 'evaluated_page' | 'evidence_report';
+  evaluationId: string | null;
+  evaluatedAt: string | null;
+  state: EvaluationResult['state'] | null;
+  confidence: EvaluationResult['confidence'] | null;
+  confidenceReasons: string[];
+  counts: EvaluationResult['counts'] | null;
+  activeFindingCount: number;
+  staleMarker: StaleMarkerRecord | null;
+  pageChecks: CheckResult[];
+  pageFindings: Finding[];
+}
+
+export interface ConfluenceBylineData {
+  pageId: string;
+  spaceKey?: string;
+  siteBaseUrl?: string;
+  controls: ConfluenceBylineControlItem[];
+  totalControlCount: number;
   disclaimer: string;
 }
 
@@ -772,6 +865,21 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
     }
   }
 
+  function buildBitbucketService(
+    deps: ResolverDeps
+  ): BitbucketConnectionService | null {
+    if (!deps.kvStore) return null;
+    const core = createCoreServices(deps.repos, deps.now);
+    return new BitbucketConnectionService({
+      kvStore: deps.kvStore,
+      secretStore: deps.secretStore,
+      siteId: deps.siteId,
+      audit: core.audit,
+      transport: deps.bitbucketTransport,
+      now: deps.now,
+    });
+  }
+
   function buildEvaluationService(deps: ResolverDeps) {
     const core = createCoreServices(deps.repos, deps.now);
     const confluenceCollector =
@@ -779,12 +887,14 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
       (deps.confluenceClient
         ? createConfluenceCollector(deps.confluenceClient, deps.siteBaseUrl)
         : undefined);
+    const bitbucketCollector = buildBitbucketService(deps)?.asEvaluationCollector();
     const evaluations = new EvaluationService({
       repos: deps.repos,
       audit: core.audit,
       jiraClient: deps.jiraClient,
       queue: deps.queue,
       confluenceCollector,
+      bitbucketCollector,
       siteBaseUrl: deps.siteBaseUrl,
       pageSize: deps.pageSize,
       maxPagesPerJob: deps.maxPagesPerJob,
@@ -853,12 +963,9 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
   }
 
   const handlers = {
-    /**
-     * Load initial workspace context: acting user, Jira projects, permissions,
-     * and local control/audit counts. Degrades gracefully if Jira permissions
-     * are restricted so the user sees an explicit actionable message.
-     */
-    getWorkspaceContext: (req: ResolverRequest): Promise<ResolverResponse<WorkspaceContextData>> =>
+    getWorkspaceContext: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<WorkspaceContextData>> =>
       withContext(req, async (deps, context) => {
         const extensionProjectKey = context.extension?.project?.key;
         const extensionIssueKey = context.extension?.issue?.key;
@@ -887,7 +994,8 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
                 ],
               }),
             ]);
-            displayName = me.displayName?.trim() || me.accountId || deps.actorAccountId;
+            displayName =
+              me.displayName?.trim() || me.accountId || deps.actorAccountId;
             projects = projPage.values;
             permissions = perms;
             jiraConnected = true;
@@ -947,10 +1055,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         };
       }),
 
-    /**
-     * Discover live Jira projects, system/custom fields, link types, issue types
-     * for an optional project, and acting user permissions (F02 & F03).
-     */
     discoverJiraMetadata: (
       req: ResolverRequest
     ): Promise<ResolverResponse<JiraMetadataBundle>> =>
@@ -966,9 +1070,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return discoverJiraMetadata(deps.jiraClient, input.projectKey);
       }),
 
-    /**
-     * Preview a candidate Jira scope & population filter before saving (F02).
-     */
     previewJiraScope: (
       req: ResolverRequest
     ): Promise<ResolverResponse<JiraScopePreviewResult>> =>
@@ -991,10 +1092,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         });
       }),
 
-    /**
-     * List all controls in the current site with their latest evaluation state,
-     * evidence confidence, active findings, stale markers, and running jobs.
-     */
     listControls: (
       req: ResolverRequest
     ): Promise<ResolverResponse<ControlOverviewItem[]>> =>
@@ -1022,11 +1119,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return items;
       }),
 
-    /**
-     * Load complete detail for a single control including latest/selected
-     * evaluation, before/after diff, normalized evidence, evaluation history,
-     * triage decisions, exceptions, stale marker, and active job status.
-     */
     getControlDetail: (
       req: ResolverRequest
     ): Promise<ResolverResponse<ControlDetailData>> =>
@@ -1087,9 +1179,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         };
       }),
 
-    /**
-     * Validate and create a new version-1 Control (F03).
-     */
     createControl: (
       req: ResolverRequest
     ): Promise<ResolverResponse<{ control: Control; ruleDescription: string }>> =>
@@ -1106,9 +1195,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         };
       }),
 
-    /**
-     * Validate and update an existing Control, incrementing version (F03).
-     */
     updateControl: (
       req: ResolverRequest
     ): Promise<ResolverResponse<{ control: Control; ruleDescription: string }>> =>
@@ -1126,9 +1212,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         };
       }),
 
-    /**
-     * Delete a Control and all associated history/triage/markers.
-     */
     deleteControl: (
       req: ResolverRequest
     ): Promise<ResolverResponse<{ deleted: true; controlId: string }>> =>
@@ -1139,10 +1222,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return { deleted: true, controlId: parsed.controlId };
       }),
 
-    /**
-     * Non-persisted Control Builder dry-run against a bounded first page of
-     * real Jira / Ledger evidence (F03).
-     */
     dryRunControl: (
       req: ResolverRequest
     ): Promise<ResolverResponse<DryRunControlData>> =>
@@ -1186,10 +1265,15 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         let jql: string | undefined;
 
         if (validationErrors.length === 0) {
-          if (targetKinds.includes('jira_issue') && candidate.scope.jira && deps.jiraClient) {
+          if (
+            targetKinds.includes('jira_issue') &&
+            candidate.scope.jira &&
+            deps.jiraClient
+          ) {
             const col = await collectJiraEvidence(deps.jiraClient, {
               scope: candidate.scope.jira,
-              maxRecords: parsed.maxPreviewRecords ?? Math.min(50, candidate.scope.maxRecords),
+              maxRecords:
+                parsed.maxPreviewRecords ?? Math.min(50, candidate.scope.maxRecords),
               maxPages: 1,
               capturedAt: nowIso,
               siteBaseUrl: deps.siteBaseUrl,
@@ -1268,10 +1352,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         };
       }),
 
-    /**
-     * Start a live evaluation (synchronous fast path for small scopes, or
-     * async chunked job via `@forge/events` v2 for multi-page scopes) (F04).
-     */
     runEvaluation: (
       req: ResolverRequest
     ): Promise<ResolverResponse<StartEvaluationResult>> =>
@@ -1289,10 +1369,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         });
       }),
 
-    /**
-     * Poll an async evaluation job's progress and return the completed
-     * EvaluationResult + diff automatically once finished (F04).
-     */
     getJobStatus: (
       req: ResolverRequest
     ): Promise<ResolverResponse<JobStatusData>> =>
@@ -1326,9 +1402,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return { job, evaluation, diff };
       }),
 
-    /**
-     * Request safe mid-run cancellation of an active evaluation job (F04).
-     */
     cancelEvaluation: (req: ResolverRequest): Promise<ResolverResponse<JobRecord>> =>
       withContext(req, async (deps) => {
         const input = JobIdInputSchema.parse(req?.payload ?? {});
@@ -1336,9 +1409,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return evaluations.cancelEvaluation(input.jobId, deps.actorAccountId);
       }),
 
-    /**
-     * Resume a failed chunked evaluation job from its saved cursor (F15).
-     */
     resumeEvaluation: (
       req: ResolverRequest
     ): Promise<ResolverResponse<StartEvaluationResult>> =>
@@ -1348,9 +1418,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return evaluations.resumeEvaluation(input.jobId, deps.actorAccountId);
       }),
 
-    /**
-     * List monthly-partitioned audit trail events newest-first (F14).
-     */
     listAuditEvents: (req: ResolverRequest): Promise<ResolverResponse<AuditEvent[]>> =>
       withContext(req, async (deps) => {
         const input = ListAuditInputSchema.parse(req?.payload ?? {});
@@ -1358,9 +1425,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return core.audit.list(input);
       }),
 
-    /**
-     * Export filtered audit trail as formatted JSON (F14).
-     */
     exportAuditJson: (
       req: ResolverRequest
     ): Promise<ResolverResponse<{ filename: string; json: string }>> =>
@@ -1375,9 +1439,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         };
       }),
 
-    /**
-     * Shared read-only Rovo/MCP tool contract entry point for UI parity checks.
-     */
     invokeReadOnlyTool: (req: ResolverRequest): Promise<ResolverResponse<unknown>> =>
       withContext(req, async (deps) => {
         const parsed = InvokeReadOnlyToolInputSchema.parse(req?.payload ?? {});
@@ -1397,10 +1458,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         }
       }),
 
-    /**
-     * Record a finding triage decision (`confirm`, `accept_risk`, `false_positive`,
-     * `request_evidence`, `assign_owner`) anchored to the evidence record hash (F07).
-     */
     triageFinding: (
       req: ResolverRequest
     ): Promise<ResolverResponse<TriageDecision>> =>
@@ -1413,9 +1470,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         );
       }),
 
-    /**
-     * Clear an existing triage decision so a finding returns to `open` on Recheck (F07).
-     */
     clearFindingTriage: (
       req: ResolverRequest
     ): Promise<ResolverResponse<{ cleared: boolean }>> =>
@@ -1429,9 +1483,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         );
       }),
 
-    /**
-     * List control exceptions with live computed `expiring_soon` / `expired` status (F13).
-     */
     listExceptions: (
       req: ResolverRequest
     ): Promise<ResolverResponse<ExceptionRecord[]>> =>
@@ -1441,9 +1492,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return governance.exceptions.list(parsed.controlId);
       }),
 
-    /**
-     * Request a scoped, time-bounded exception validated against the control's policy (F13).
-     */
     createException: (
       req: ResolverRequest
     ): Promise<ResolverResponse<ExceptionRecord>> =>
@@ -1456,9 +1504,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         );
       }),
 
-    /**
-     * Approve a requested exception (enforces distinct-approver separation of duties).
-     */
     approveException: (
       req: ResolverRequest
     ): Promise<ResolverResponse<ExceptionRecord>> =>
@@ -1472,9 +1517,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         );
       }),
 
-    /**
-     * Reject a pending exception request.
-     */
     rejectException: (
       req: ResolverRequest
     ): Promise<ResolverResponse<ExceptionRecord>> =>
@@ -1488,9 +1530,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         );
       }),
 
-    /**
-     * Close/revoke an exception early so failures resume counting on Recheck.
-     */
     closeException: (
       req: ResolverRequest
     ): Promise<ResolverResponse<ExceptionRecord>> =>
@@ -1504,10 +1543,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         );
       }),
 
-    /**
-     * Step 1 of Two-Step Confirmed Remediation: draft a minimal repair plan with
-     * deterministic `planId` and idempotency keys without performing external writes (F08).
-     */
     draftRepairPlan: (req: ResolverRequest): Promise<ResolverResponse<unknown>> =>
       withContext(req, async (deps) => {
         const parsed = DraftRepairPlanResolverInputSchema.parse(req?.payload ?? {});
@@ -1515,10 +1550,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return tools.draftRepairPlan(parsed);
       }),
 
-    /**
-     * Step 2 of Two-Step Confirmed Remediation: execute a drafted plan idempotently
-     * after explicit human confirmation, deriving actor identity server-side (F08).
-     */
     confirmRepairPlan: (req: ResolverRequest): Promise<ResolverResponse<unknown>> =>
       withContext(req, async (deps) => {
         const parsed = ConfirmRepairPlanResolverInputSchema.parse(req?.payload ?? {});
@@ -1542,18 +1573,12 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         });
       }),
 
-    /**
-     * List all user-owned Evidence Ledgers with counts and provenance modes (F11).
-     */
     listLedgers: (req: ResolverRequest): Promise<ResolverResponse<LedgerSummary[]>> =>
       withContext(req, async (deps) => {
         const { ledger } = buildLedger(deps);
         return ledger.listLedgers();
       }),
 
-    /**
-     * List normalized Evidence Ledger records (all ledgers or filtered by ledgerId) (F11).
-     */
     listLedgerRecords: (
       req: ResolverRequest
     ): Promise<ResolverResponse<LedgerRecordEnvelope[]>> =>
@@ -1563,9 +1588,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return ledger.listRecords(parsed.ledgerId);
       }),
 
-    /**
-     * Validate and import a JSON batch of change or generic ledger records (F11).
-     */
     importLedgerJson: (
       req: ResolverRequest
     ): Promise<ResolverResponse<LedgerImportResult>> =>
@@ -1576,10 +1598,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return ledger.importJson(parsed, actor);
       }),
 
-    /**
-     * Create or manually edit a single Evidence Ledger record, stamping `mode: 'manual'`,
-     * `editedBy`, and `lastEditedAt` (F11).
-     */
     upsertManualLedgerRecord: (
       req: ResolverRequest
     ): Promise<ResolverResponse<LedgerRecordEnvelope>> =>
@@ -1596,9 +1614,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         );
       }),
 
-    /**
-     * Delete a single Evidence Ledger record and write an audit event (F11).
-     */
     deleteLedgerRecord: (
       req: ResolverRequest
     ): Promise<ResolverResponse<{ deleted: boolean }>> =>
@@ -1609,9 +1624,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return ledger.deleteRecord(parsed.ledgerId, parsed.recordId, actor);
       }),
 
-    /**
-     * Delete an entire Evidence Ledger and all records inside it (F11).
-     */
     deleteLedger: (
       req: ResolverRequest
     ): Promise<ResolverResponse<{ deletedCount: number }>> =>
@@ -1622,10 +1634,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return ledger.deleteLedger(parsed.ledgerId, actor);
       }),
 
-    /**
-     * Discover accessible Confluence spaces and (optionally) recent pages in a
-     * space for policy-source linking and evidence report publishing (WP10).
-     */
     discoverConfluenceMetadata: (
       req: ResolverRequest
     ): Promise<ResolverResponse<ConfluenceMetadataBundle>> =>
@@ -1641,10 +1649,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return discoverConfluenceMetadata(deps.confluenceClient, parsed.spaceKey);
       }),
 
-    /**
-     * Publish or update a dated Confluence Storage Format evidence page for a
-     * control's evaluation, strictly idempotent per evaluation run (F09).
-     */
     publishConfluenceEvidence: (
       req: ResolverRequest
     ): Promise<ResolverResponse<PublishedConfluencePageResult>> =>
@@ -1674,9 +1678,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         });
       }),
 
-    /**
-     * Inspect Sample Pack installation status and verify manifest objects exist (F12).
-     */
     getSamplePackHealth: (
       req: ResolverRequest
     ): Promise<ResolverResponse<PackHealthReport>> =>
@@ -1685,10 +1686,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         return pack.getHealth();
       }),
 
-    /**
-     * Idempotently install or repair the declarative Identity & Security Sample
-     * Pack v1 using only public Jira, Confluence, Ledger, and Control services (F12).
-     */
     installSamplePack: (
       req: ResolverRequest
     ): Promise<ResolverResponse<PackInstallResult>> =>
@@ -1704,10 +1701,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         });
       }),
 
-    /**
-     * Cleanly reset ONLY the objects recorded in the Sample Pack manifest,
-     * leaving all user-owned Jira, Confluence, Ledger, and Control data untouched (F12).
-     */
     resetSamplePack: (
       req: ResolverRequest
     ): Promise<ResolverResponse<PackResetResult>> =>
@@ -1715,10 +1708,7 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         const { pack } = buildPackInstaller(deps);
         return pack.reset(deps.actorAccountId);
       }),
-    /**
-     * Load all ControlTrace controls, checks, and findings touching a specific
-     * Jira issue (directly as Jira evidence or via linked ChangeEvidence) (F16).
-     */
+
     getIssuePanelFindings: (
       req: ResolverRequest
     ): Promise<ResolverResponse<IssuePanelFindingsData>> =>
@@ -1793,7 +1783,11 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
               f.refs.some((r) => r.sourceId.trim().toUpperCase() === resolvedKey)
           );
 
-          if (allRecordIds.size === 0 && checks.length === 0 && findings.length === 0) {
+          if (
+            allRecordIds.size === 0 &&
+            checks.length === 0 &&
+            findings.length === 0
+          ) {
             continue;
           }
 
@@ -1825,14 +1819,16 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
             findings,
             triage: relevantTriage,
             passedCount: checks.filter((c) => c.status === 'pass').length,
-            failedCount: checks.filter((c) => c.status === 'fail' && !c.excepted).length,
+            failedCount: checks.filter((c) => c.status === 'fail' && !c.excepted)
+              .length,
             unknownCount: checks.filter((c) => c.status === 'unknown').length,
           });
         }
 
         matchedControls.sort((a, b) => {
           if (b.failedCount !== a.failedCount) return b.failedCount - a.failedCount;
-          if (b.unknownCount !== a.unknownCount) return b.unknownCount - a.unknownCount;
+          if (b.unknownCount !== a.unknownCount)
+            return b.unknownCount - a.unknownCount;
           return a.controlName.localeCompare(b.controlName);
         });
 
@@ -1862,10 +1858,6 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
         };
       }),
 
-    /**
-     * Render a downloadable Markdown Evidence Report for any evaluated control,
-     * providing a zero-dependency fallback when Confluence publishing is unavailable (F09).
-     */
     exportMarkdownEvidenceReport: (
       req: ResolverRequest
     ): Promise<ResolverResponse<MarkdownEvidenceReport>> =>
@@ -1907,6 +1899,255 @@ export function createControlTraceResolvers(getDeps: ResolverDepsFactory) {
           exceptions,
           generatedAt: (deps.now ?? defaultClock)(),
         });
+      }),
+
+    importLedgerCsv: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<LedgerImportResult>> =>
+      withContext(req, async (deps) => {
+        const parsed = ImportLedgerCsvInputSchema.parse(req?.payload ?? {});
+        const { ledger } = buildLedger(deps);
+        const actor = await resolveActorDisplayName(deps);
+        return ledger.importCsv(parsed, actor);
+      }),
+
+    bulkTriageFindings: (
+      req: ResolverRequest
+    ): Promise<
+      ResolverResponse<{
+        controlId: string;
+        totalTargeted: number;
+        succeededCount: number;
+        failed: { findingKey: string; error: string }[];
+      }>
+    > =>
+      withContext(req, async (deps) => {
+        const parsed = BulkTriageFindingsInputSchema.parse(req?.payload ?? {});
+        const evaluation = parsed.evaluationId
+          ? await deps.repos.evaluations.getById(
+              parsed.controlId,
+              parsed.evaluationId
+            )
+          : await deps.repos.evaluations.getLatest(parsed.controlId);
+
+        if (!evaluation) {
+          throw new ServiceValidationError(
+            'Run an evaluation before bulk-triaging findings.'
+          );
+        }
+
+        const keySet = new Set(parsed.findingKeys ?? []);
+        const targetKeys =
+          keySet.size > 0
+            ? Array.from(keySet)
+            : evaluation.findings
+                .filter((f) => (parsed.ruleId ? f.ruleId === parsed.ruleId : true))
+                .map((f) => f.key);
+
+        if (targetKeys.length === 0) {
+          throw new ServiceValidationError(
+            'No matching findings found to bulk-triage.'
+          );
+        }
+
+        const { governance } = buildGovernance(deps);
+        let succeededCount = 0;
+        const failed: { findingKey: string; error: string }[] = [];
+
+        for (const findingKey of targetKeys) {
+          try {
+            await governance.triage.decide(
+              {
+                controlId: parsed.controlId,
+                findingKey,
+                decision: parsed.decision,
+                reason: parsed.reason,
+                expiresAt: parsed.expiresAt,
+                owner: parsed.owner,
+                evaluationId: evaluation.id,
+              },
+              deps.actorAccountId
+            );
+            succeededCount += 1;
+          } catch (caught) {
+            failed.push({
+              findingKey,
+              error: redactSecrets(
+                caught instanceof Error ? caught.message : String(caught)
+              ),
+            });
+          }
+        }
+
+        return {
+          controlId: parsed.controlId,
+          totalTargeted: targetKeys.length,
+          succeededCount,
+          failed,
+        };
+      }),
+
+    getBitbucketConnection: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<BitbucketConnectionView>> =>
+      withContext(req, async (deps) => {
+        const svc = buildBitbucketService(deps);
+        if (!svc) {
+          return {
+            configured: false,
+            enabled: false,
+            workspace: '',
+            repositories: [],
+            reviewerGroup: 'security-reviewers',
+            securityReviewers: [],
+            windowDays: 90,
+            hasToken: false,
+            lastCapabilityReport: null,
+          };
+        }
+        return svc.getConnection();
+      }),
+
+    saveBitbucketConnection: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<BitbucketConnectionView>> =>
+      withContext(req, async (deps) => {
+        const parsed = SaveBitbucketConnectionInputSchema.parse(req?.payload ?? {});
+        const svc = buildBitbucketService(deps);
+        if (!svc) {
+          throw new ServiceValidationError('Bitbucket storage is unavailable.');
+        }
+        const actor = await resolveActorDisplayName(deps);
+        return svc.saveConnection(parsed as SaveBitbucketConnectionInput, actor);
+      }),
+
+    testBitbucketConnection: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<BitbucketCapabilityReport>> =>
+      withContext(req, async (deps) => {
+        const parsed = TestBitbucketConnectionInputSchema.parse(req?.payload ?? {});
+        const svc = buildBitbucketService(deps);
+        if (!svc) {
+          throw new ServiceValidationError('Bitbucket service is unavailable.');
+        }
+        const actor = await resolveActorDisplayName(deps);
+        return svc.testConnection(actor, parsed);
+      }),
+
+    /**
+     * Load all ControlTrace controls linked to a Confluence policy page
+     * (either as `control.policy.pageId`, evaluated as C3 Confluence evidence,
+     * or published as a ControlTrace Evidence Report) (WP15D / F23).
+     */
+    getConfluencePolicyControls: (
+      req: ResolverRequest
+    ): Promise<ResolverResponse<ConfluenceBylineData>> =>
+      withContext(req, async (deps, context) => {
+        const parsed = GetConfluencePolicyControlsInputSchema.parse(
+          req?.payload ?? {}
+        );
+        const pageId = (
+          parsed.pageId ?? context.extension?.content?.id ?? ''
+        ).trim();
+
+        if (!pageId) {
+          throw new ServiceValidationError(
+            'Confluence pageId is required for the ControlTrace policy byline.'
+          );
+        }
+
+        const spaceKey = context.extension?.space?.key?.trim() || undefined;
+        const controls = await deps.repos.controls.list();
+        const expectedRecordId = `confluence:${pageId}`.toUpperCase();
+        const matchedControls: ConfluenceBylineControlItem[] = [];
+
+        for (const control of controls) {
+          const [latestEvaluation, staleMarker, evidencePageLink] =
+            await Promise.all([
+              deps.repos.evaluations.getLatest(control.id),
+              deps.repos.jobs.getStaleMarker(control.id),
+              deps.repos.actions.getEvidencePageLink(control.id),
+            ]);
+
+          const isPolicySource = control.policy?.pageId?.trim() === pageId;
+          const isEvidenceReport = evidencePageLink?.pageId?.trim() === pageId;
+
+          let isEvaluatedPage = false;
+          let pageChecks: CheckResult[] = [];
+          let pageFindings: Finding[] = [];
+
+          if (latestEvaluation) {
+            pageChecks = latestEvaluation.checks.filter(
+              (c) =>
+                c.recordId.toUpperCase() === expectedRecordId ||
+                c.refs.some((r) => r.sourceId.trim() === pageId)
+            );
+            pageFindings = latestEvaluation.findings.filter(
+              (f) =>
+                f.recordId.toUpperCase() === expectedRecordId ||
+                f.refs.some((r) => r.sourceId.trim() === pageId)
+            );
+
+            if (pageChecks.length > 0 || pageFindings.length > 0) {
+              isEvaluatedPage = true;
+            } else {
+              const evidence = await deps.repos.evaluations.getEvidence(
+                latestEvaluation.id
+              );
+              isEvaluatedPage = evidence.some(
+                (ev) =>
+                  ev.kind === 'confluence_page' && ev.pageId.trim() === pageId
+              );
+            }
+          }
+
+          if (!isPolicySource && !isEvaluatedPage && !isEvidenceReport) {
+            continue;
+          }
+
+          const matchKind: ConfluenceBylineControlItem['matchKind'] =
+            isPolicySource
+              ? 'policy_source'
+              : isEvaluatedPage
+                ? 'evaluated_page'
+                : 'evidence_report';
+
+          matchedControls.push({
+            controlId: control.id,
+            controlName: control.name,
+            controlStatement: control.statement,
+            severity: control.severity,
+            version: control.version,
+            matchKind,
+            evaluationId: latestEvaluation?.id ?? null,
+            evaluatedAt: latestEvaluation?.evaluatedAt ?? null,
+            state: latestEvaluation?.state ?? null,
+            confidence: latestEvaluation?.confidence ?? null,
+            confidenceReasons: latestEvaluation?.confidenceReasons ?? [],
+            counts: latestEvaluation?.counts ?? null,
+            activeFindingCount: countActionableFindings(latestEvaluation),
+            staleMarker,
+            pageChecks,
+            pageFindings,
+          });
+        }
+
+        matchedControls.sort((a, b) => {
+          if (b.activeFindingCount !== a.activeFindingCount) {
+            return b.activeFindingCount - a.activeFindingCount;
+          }
+          return a.controlName.localeCompare(b.controlName);
+        });
+
+        return {
+          pageId,
+          spaceKey,
+          siteBaseUrl: deps.siteBaseUrl,
+          controls: matchedControls,
+          totalControlCount: controls.length,
+          disclaimer:
+            'ControlTrace provides readiness evidence for human review. It is not a certification and does not guarantee compliance.',
+        };
       }),
   };
 
