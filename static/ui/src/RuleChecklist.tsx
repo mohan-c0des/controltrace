@@ -1,28 +1,26 @@
 /**
- * ControlTrace v3 — Scope Mapping, Evidence Quality & Rule Checklist (WP14B)
+ * ControlTrace v3 — Scope Mapping, Evidence Quality & Rule Checklist (UI Batch 3)
  *
- * Implements Section 10 (F05) and WP19:
+ * Implements Section 10 (F05) and WP19 with upgraded visual clarity:
  * 1. Scope Mapping & Evidence Quality Panel:
- *    - Policy source link (or explicit note when unlinked), configured Jira /
- *      Confluence / Ledger scopes, population filters, sensitive path patterns,
- *      and record cap.
- *    - Collected source breakdown (system, mode chip, record count, capture time),
- *      matched / evaluated / omitted / truncated accounting, permission note,
- *      and explicit confidence / priority / incomplete reasons.
+ *    - Policy source link, configured Jira / Confluence / Ledger scopes,
+ *      population filters, sensitive path patterns, and record cap.
+ *    - Collected source mode chips, confidence factors, priority reasons,
+ *      and incomplete/truncation callouts.
  * 2. Expandable Rule-by-Rule Evidence Checklist:
  *    - Flattens arbitrarily nested `ALL` / `ANY` / `AT_LEAST` rule trees while
- *      preserving group path context and optional `when` applicability predicates.
- *    - Shows Pass / Fail / Unknown / N/A / Excepted counts per rule.
- *    - Clicking a rule row expands to the exact evaluated records with outcome
- *      badges (icon + text), deterministic reasons, source links, and a direct
- *      "Inspect" button that opens the Evidence Inspection Drawer (`F06`).
+ *      preserving group path badges and `when` predicates.
+ *    - Compact visual Pass/Fail/Unknown health meter on every rule row.
+ *    - Expand All / Collapse All toggle + status filter pills + direct
+ *      "Inspect Drawer" button on every evaluated record.
  */
 
 import React, { useMemo, useState } from 'react';
 import { router } from '@forge/bridge';
+import { Icon, OutcomeMeter } from './UiPrimitives';
 
 // ============================================================================
-// 1. Structural Contracts (Compatible with App.tsx & Domain Types)
+// 1. Structural Contracts (Compatible with ControlDetailTab & Domain Types)
 // ============================================================================
 
 type Outcome = 'pass' | 'fail' | 'unknown' | 'not_applicable';
@@ -288,6 +286,19 @@ export function RuleChecklist({
     setExpandedRuleIds((prev) => ({ ...prev, [ruleId]: !prev[ruleId] }));
   };
 
+  const allExpanded =
+    ruleRows.length > 0 && ruleRows.every((r) => Boolean(expandedRuleIds[r.id]));
+
+  const toggleExpandAll = () => {
+    if (allExpanded) {
+      setExpandedRuleIds({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const r of ruleRows) next[r.id] = true;
+      setExpandedRuleIds(next);
+    }
+  };
+
   return (
     <div className="ct-rc-stack">
       <style>{CHECKLIST_STYLES}</style>
@@ -296,20 +307,26 @@ export function RuleChecklist({
       <div className="ct-rc-card">
         <div className="ct-rc-head">
           <div>
-            <h3 className="ct-rc-title">Scope Mapping &amp; Evidence Quality</h3>
+            <h3 className="ct-rc-title">
+              <Icon name="compass" size={15} />
+              <span>Scope Mapping &amp; Evidence Quality</span>
+            </h3>
             <p className="ct-rc-sub">
-              Exact configured boundaries, live/imported source mix, and every reason affecting
-              evidence confidence or priority.
+              Exact configured boundaries, live/imported source mix, and every deterministic reason
+              affecting evidence confidence or priority.
             </p>
           </div>
           {control.policy?.url ? (
             <button
               type="button"
-              className="ct-rc-link"
+              className="ct-rc-policy-btn"
               onClick={() => void openExternalUrl(control.policy?.url)}
             >
-              Policy Source: {control.policy.title || control.policy.pageId}
-              {control.policy.section ? ` (${control.policy.section})` : ''} ↗
+              <Icon name="file" size={13} />
+              <span>
+                Policy: {control.policy.title || control.policy.pageId}
+                {control.policy.section ? ` (${control.policy.section})` : ''} ↗
+              </span>
             </button>
           ) : (
             <span className="ct-rc-pill ct-rc-pill-neutral">No Confluence policy linked</span>
@@ -323,14 +340,16 @@ export function RuleChecklist({
               {control.scope.jira && (
                 <li>
                   <strong>Jira:</strong> Projects{' '}
-                  <code>{control.scope.jira.projects.join(', ') || '—'}</code>
+                  <code className="ct-rc-code">
+                    {control.scope.jira.projects.join(', ') || '—'}
+                  </code>
                   {control.scope.jira.issueTypes?.length
                     ? ` · Types: ${control.scope.jira.issueTypes.join(', ')}`
                     : ''}
                   {control.scope.jira.jql ? (
                     <>
                       {' '}
-                      · JQL: <code>{control.scope.jira.jql}</code>
+                      · JQL: <code className="ct-rc-code">{control.scope.jira.jql}</code>
                     </>
                   ) : null}
                 </li>
@@ -338,7 +357,9 @@ export function RuleChecklist({
               {control.scope.confluence && (
                 <li>
                   <strong>Confluence:</strong> Spaces{' '}
-                  <code>{control.scope.confluence.spaceKeys.join(', ') || '—'}</code>
+                  <code className="ct-rc-code">
+                    {control.scope.confluence.spaceKeys.join(', ') || '—'}
+                  </code>
                   {control.scope.confluence.labels?.length
                     ? ` · Labels: ${control.scope.confluence.labels.join(', ')}`
                     : ''}
@@ -347,7 +368,9 @@ export function RuleChecklist({
               {control.scope.ledger && (
                 <li>
                   <strong>Evidence Ledger:</strong> Types{' '}
-                  <code>{control.scope.ledger.recordTypes.join(', ')}</code>
+                  <code className="ct-rc-code">
+                    {control.scope.ledger.recordTypes.join(', ')}
+                  </code>
                   {control.scope.ledger.repositories?.length
                     ? ` · Repos: ${control.scope.ledger.repositories.join(', ')}`
                     : ''}
@@ -362,7 +385,7 @@ export function RuleChecklist({
               {control.scope.pathPatterns && control.scope.pathPatterns.length > 0 && (
                 <li>
                   <strong>Sensitive Path Patterns:</strong>{' '}
-                  <code>{control.scope.pathPatterns.join(', ')}</code>
+                  <code className="ct-rc-code">{control.scope.pathPatterns.join(', ')}</code>
                 </li>
               )}
               <li>
@@ -439,13 +462,25 @@ export function RuleChecklist({
       <div className="ct-rc-card">
         <div className="ct-rc-head">
           <div>
-            <h3 className="ct-rc-title">Evidence Checklist by Rule ({ruleRows.length})</h3>
+            <h3 className="ct-rc-title">
+              <Icon name="listChecks" size={15} />
+              <span>Evidence Checklist by Rule ({ruleRows.length})</span>
+            </h3>
             <p className="ct-rc-sub">
-              Expand any rule row to drill down into the exact evaluated records and open the
+              Click any rule row to drill down into the exact evaluated records and open the
               Evidence Inspection Drawer.
             </p>
           </div>
           <div className="ct-rc-filter-row" role="group" aria-label="Filter expanded checks">
+            {ruleRows.length > 0 && (
+              <button
+                type="button"
+                className="ct-rc-chip"
+                onClick={toggleExpandAll}
+              >
+                {allExpanded ? 'Collapse All' : 'Expand All'}
+              </button>
+            )}
             {(['all', 'fail', 'unknown', 'pass'] as const).map((f) => (
               <button
                 key={f}
@@ -454,7 +489,7 @@ export function RuleChecklist({
                 onClick={() => setStatusFilter(f)}
               >
                 {f === 'all'
-                  ? 'Show All Records'
+                  ? 'All Records'
                   : f === 'fail'
                     ? 'Failures Only'
                     : f === 'unknown'
@@ -482,8 +517,17 @@ export function RuleChecklist({
                 return chk.status === statusFilter;
               });
 
+              const rowAccent =
+                failed > 0
+                  ? 'ct-rc-accent-fail'
+                  : unknown > 0
+                    ? 'ct-rc-accent-warn'
+                    : passed > 0
+                      ? 'ct-rc-accent-pass'
+                      : 'ct-rc-accent-idle';
+
               return (
-                <div key={row.id} className="ct-rc-rule-card">
+                <div key={row.id} className={`ct-rc-rule-card ${rowAccent}`}>
                   <button
                     type="button"
                     className="ct-rc-rule-toggle"
@@ -491,10 +535,13 @@ export function RuleChecklist({
                     onClick={() => toggleRule(row.id)}
                   >
                     <div className="ct-rc-rule-left">
-                      <span className="ct-rc-chevron" aria-hidden="true">
-                        {isExpanded ? '▾' : '▸'}
+                      <span
+                        className={`ct-rc-chevron ${isExpanded ? 'ct-rc-chevron-open' : ''}`}
+                        aria-hidden="true"
+                      >
+                        <Icon name="chevronRight" size={14} />
                       </span>
-                      <div>
+                      <div style={{ flex: 1, minWidth: 0 }}>
                         <div className="ct-rc-rule-label-row">
                           <strong className="ct-rc-rule-label">{row.label}</strong>
                           <span className={`ct-rc-pill ct-rc-sev-${row.severity}`}>
@@ -507,7 +554,21 @@ export function RuleChecklist({
                         </div>
                         {row.when && row.when.length > 0 && (
                           <div className="ct-rc-when">
-                            Applies when: <code>{row.when.map(formatPredicate).join(' AND ')}</code>
+                            Applies when:{' '}
+                            <code className="ct-rc-code">
+                              {row.when.map(formatPredicate).join(' AND ')}
+                            </code>
+                          </div>
+                        )}
+                        {row.checks.length > 0 && (
+                          <div className="ct-rc-mini-meter">
+                            <OutcomeMeter
+                              passed={passed + excepted}
+                              failed={failed}
+                              unknown={unknown}
+                              notApplicable={na}
+                              compact
+                            />
                           </div>
                         )}
                       </div>
@@ -588,7 +649,8 @@ export function RuleChecklist({
                                           className="ct-rc-btn-xs"
                                           onClick={() => onInspectRecord(chk.recordId)}
                                         >
-                                          Inspect Drawer
+                                          <Icon name="eye" size={12} />
+                                          <span>Inspect Drawer</span>
                                         </button>
                                         {firstRef?.url && (
                                           <button
@@ -621,7 +683,7 @@ export function RuleChecklist({
 }
 
 // ============================================================================
-// 4. Scoped Styles
+// 4. Scoped Modern Styles
 // ============================================================================
 
 const CHECKLIST_STYLES = `
@@ -632,9 +694,10 @@ const CHECKLIST_STYLES = `
   }
   .ct-rc-card {
     background: #FFFFFF;
-    border: 1px solid #DCDFE4;
-    border-radius: 8px;
-    padding: 16px 20px;
+    border: 1px solid #E1E6EE;
+    border-radius: 14px;
+    padding: 18px 20px;
+    box-shadow: 0 2px 10px rgba(9, 30, 66, 0.035);
   }
   .ct-rc-head {
     display: flex;
@@ -642,17 +705,37 @@ const CHECKLIST_STYLES = `
     justify-content: space-between;
     align-items: flex-start;
     gap: 10px;
-    margin-bottom: 12px;
+    margin-bottom: 14px;
   }
   .ct-rc-title {
     margin: 0;
     font-size: 15px;
-    color: #172B4D;
+    color: #091E42;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
   }
   .ct-rc-sub {
     margin: 3px 0 0;
     font-size: 12px;
     color: #626F86;
+  }
+  .ct-rc-policy-btn {
+    border: 1px solid #BCD6FF;
+    background: #EEF5FF;
+    color: #0055CC;
+    border-radius: 8px;
+    padding: 6px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: inherit;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .ct-rc-policy-btn:hover {
+    background: #DCEBFF;
   }
   .ct-rc-scope-grid {
     display: grid;
@@ -660,32 +743,32 @@ const CHECKLIST_STYLES = `
     gap: 12px;
   }
   .ct-rc-box {
-    background: #F7F8F9;
-    border: 1px solid #EBECF0;
-    border-radius: 6px;
-    padding: 12px;
+    background: #F7F9FC;
+    border: 1px solid #E5EAF2;
+    border-radius: 10px;
+    padding: 13px 14px;
   }
   .ct-rc-kicker {
     display: block;
-    font-size: 10px;
-    font-weight: 700;
+    font-size: 10.5px;
+    font-weight: 800;
     text-transform: uppercase;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.05em;
     color: #626F86;
-    margin-bottom: 6px;
+    margin-bottom: 7px;
   }
   .ct-rc-subkicker {
     font-size: 11px;
     font-weight: 700;
     color: #44546F;
-    margin-bottom: 3px;
+    margin-bottom: 4px;
   }
   .ct-rc-list {
     margin: 0;
     padding-left: 16px;
     font-size: 12px;
     color: #172B4D;
-    line-height: 1.5;
+    line-height: 1.55;
   }
   .ct-rc-source-chips {
     display: flex;
@@ -696,8 +779,8 @@ const CHECKLIST_STYLES = `
     background: #FFF7D6;
     border: 1px solid #F5CD47;
     color: #7F5F01;
-    border-radius: 5px;
-    padding: 6px 8px;
+    border-radius: 8px;
+    padding: 8px 10px;
     font-size: 12px;
   }
   .ct-rc-filter-row {
@@ -706,15 +789,19 @@ const CHECKLIST_STYLES = `
     gap: 6px;
   }
   .ct-rc-chip {
-    border: 1px solid #DCDFE4;
-    background: #F7F8F9;
+    border: 1px solid #D5DCE6;
+    background: #F7F9FC;
     color: #44546F;
     border-radius: 999px;
-    padding: 4px 10px;
-    font-size: 11px;
+    padding: 5px 11px;
+    font-size: 11.5px;
     font-weight: 600;
     cursor: pointer;
     font-family: inherit;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+  .ct-rc-chip:hover {
+    background: #EBEEF4;
   }
   .ct-rc-chip-active {
     background: #0C66E4;
@@ -724,42 +811,58 @@ const CHECKLIST_STYLES = `
   .ct-rc-rule-list {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
   }
   .ct-rc-rule-card {
-    border: 1px solid #DFE1E6;
-    border-radius: 6px;
+    border: 1px solid #DCE3EE;
+    border-left: 4px solid #C1C7D0;
+    border-radius: 11px;
     overflow: hidden;
     background: #FFFFFF;
+    transition: box-shadow 0.14s ease, border-color 0.14s ease;
   }
+  .ct-rc-rule-card:hover {
+    box-shadow: 0 4px 14px rgba(9, 30, 66, 0.05);
+  }
+  .ct-rc-accent-pass { border-left-color: #1F845A; }
+  .ct-rc-accent-fail { border-left-color: #C9372C; }
+  .ct-rc-accent-warn { border-left-color: #D97706; }
+  .ct-rc-accent-idle { border-left-color: #B3BAC5; }
+
   .ct-rc-rule-toggle {
     width: 100%;
     text-align: left;
     border: none;
-    background: #FAFBFC;
-    padding: 10px 12px;
+    background: #FAFCFF;
+    padding: 12px 14px;
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
-    gap: 10px;
+    gap: 12px;
     cursor: pointer;
     font-family: inherit;
+    transition: background 0.14s ease;
   }
   .ct-rc-rule-toggle:hover {
-    background: #F1F2F4;
+    background: #F1F6FF;
   }
   .ct-rc-rule-left {
     display: flex;
     align-items: flex-start;
-    gap: 8px;
-    flex: 1 1 300px;
+    gap: 9px;
+    flex: 1 1 310px;
     min-width: 0;
   }
   .ct-rc-chevron {
-    font-size: 13px;
     color: #44546F;
-    line-height: 1.4;
+    margin-top: 2px;
+    transition: transform 0.16s ease;
+    display: inline-flex;
+  }
+  .ct-rc-chevron-open {
+    transform: rotate(90deg);
+    color: #0C66E4;
   }
   .ct-rc-rule-label-row {
     display: flex;
@@ -768,21 +871,25 @@ const CHECKLIST_STYLES = `
     gap: 6px;
   }
   .ct-rc-rule-label {
-    font-size: 13px;
-    color: #172B4D;
+    font-size: 13.5px;
+    color: #091E42;
   }
   .ct-rc-when {
     margin-top: 4px;
     font-size: 11px;
     color: #626F86;
   }
+  .ct-rc-mini-meter {
+    margin-top: 7px;
+    max-width: 240px;
+  }
   .ct-rc-group-tag {
     font-size: 10px;
     font-weight: 700;
     background: #E9F2FF;
     color: #0055CC;
-    padding: 2px 6px;
-    border-radius: 4px;
+    padding: 2px 7px;
+    border-radius: 5px;
   }
   .ct-rc-counts {
     display: flex;
@@ -790,28 +897,32 @@ const CHECKLIST_STYLES = `
     gap: 6px;
   }
   .ct-rc-expanded {
-    border-top: 1px solid #DFE1E6;
-    padding: 10px 12px;
+    border-top: 1px solid #E3E7ED;
+    padding: 12px 14px;
     background: #FFFFFF;
   }
   .ct-rc-table-wrap { overflow-x: auto; }
   .ct-rc-table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 12px;
+    font-size: 12.5px;
   }
   .ct-rc-table th {
     text-align: left;
-    padding: 6px 8px;
-    border-bottom: 2px solid #DFE1E6;
+    padding: 7px 9px;
+    border-bottom: 2px solid #E1E6EE;
     font-size: 10px;
     text-transform: uppercase;
+    letter-spacing: 0.04em;
     color: #626F86;
   }
   .ct-rc-table td {
-    padding: 8px;
-    border-bottom: 1px solid #EBECF0;
+    padding: 9px;
+    border-bottom: 1px solid #EEF1F6;
     vertical-align: top;
+  }
+  .ct-rc-table tbody tr:hover td {
+    background: #FAFBFD;
   }
   .ct-rc-row-actions {
     display: flex;
@@ -820,18 +931,23 @@ const CHECKLIST_STYLES = `
     white-space: nowrap;
   }
   .ct-rc-btn-xs {
-    border: none;
-    background: #EBECF0;
+    border: 1px solid #D5DCE6;
+    background: #FFFFFF;
     color: #172B4D;
-    border-radius: 5px;
-    padding: 4px 8px;
-    font-size: 11px;
+    border-radius: 7px;
+    padding: 4px 9px;
+    font-size: 11.5px;
     font-weight: 600;
     cursor: pointer;
     font-family: inherit;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
   }
   .ct-rc-btn-xs:hover {
-    background: #DCDFE4;
+    background: #EEF5FF;
+    border-color: #85B8FF;
+    color: #0055CC;
   }
   .ct-rc-link {
     background: none;
@@ -847,7 +963,7 @@ const CHECKLIST_STYLES = `
   .ct-rc-pill {
     display: inline-flex;
     align-items: center;
-    padding: 2px 8px;
+    padding: 2px 9px;
     border-radius: 999px;
     font-size: 11px;
     font-weight: 700;
@@ -865,9 +981,9 @@ const CHECKLIST_STYLES = `
   .ct-rc-code {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 11px;
-    background: #EBECF0;
-    padding: 1px 5px;
-    border-radius: 4px;
+    background: #EFF2F7;
+    padding: 1px 6px;
+    border-radius: 5px;
     color: #172B4D;
   }
   .ct-rc-bold { font-weight: 600; color: #172B4D; }

@@ -1,17 +1,24 @@
 /**
- * ControlTrace v3 — Start & Setup, Evidence Ledger & Audit Trail Tabs (WP15D-3)
+ * ControlTrace v3 — Start & Setup, Evidence Ledger & Audit Trail Tabs (UI Batch 4)
  *
- * Exports three focused, self-contained tabs cleanly separated from `App.tsx`:
- * 1. `SetupTab`  — F01 three-path onboarding router + F12 declarative Sample Pack
- *                  installer, health check, golden verification & manifest reset.
- * 2. `LedgerTab` — F11 & WP27 user-owned Evidence Ledger JSON + CSV batch importer,
- *                  manual PR / change editor (preserving four-outcome approval/check
- *                  fidelity), and record/ledger deletion.
- * 3. `AuditTab`  — F14 monthly-partitioned tenant audit trail with control filter
- *                  and JSON download/inline export.
+ * Preserves 100% of F01, F11, F12, F14 & WP27 functionality while upgrading:
+ * 1. `SetupTab`  — Elevated 3-path onboarding cards with icon badges, live
+ *                  orbiting pulse banner during Sample Pack install/reset, and
+ *                  spinners across every action.
+ * 2. `LedgerTab` — Compact workspace switcher (Records vs. Batch Import + top
+ *                  Manual Editor) to eliminate scrolling, shimmer skeletons,
+ *                  and spinners on import/save/delete.
+ * 3. `AuditTab`  — Local refresh/export spinners, instant search filter, and
+ *                  semantic color-coded event pills.
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Icon,
+  LoadingPulseBanner,
+  SkeletonTable,
+  Spinner,
+} from './UiPrimitives';
 import {
   callResolver,
   formatDateTime,
@@ -175,12 +182,28 @@ export function SetupTab({
 
   return (
     <section className="ct-section">
+      <style>{LEDGER_SETUP_STYLES}</style>
+
+      {/* Live Orbiting Animation During Pack Operations */}
+      {packBusy === 'install' && (
+        <LoadingPulseBanner
+          title={`Installing & verifying Sample Pack in ${packProjectKey}...`}
+          subtitle="Creating real Jira issues, links, Confluence policy pages, Ledger PRs, and evaluating C1–C4 against golden expectations."
+        />
+      )}
+      {packBusy === 'reset' && (
+        <LoadingPulseBanner
+          title="Resetting Sample Pack manifest objects..."
+          subtitle="Safely removing only objects tracked in the Sample Pack manifest; user-owned data is never touched."
+        />
+      )}
+
       {/* F01 Three-Path Onboarding Router */}
       <div className="ct-card">
         <div className="ct-card-head">
           <div>
             <h2>Welcome to ControlTrace</h2>
-            <p className="ct-small ct-muted">
+            <p className="ct-small ct-muted ct-mt-4">
               A security control turns a written policy into explicit, testable rules evaluated
               deterministically against live Jira, live Confluence, and user-owned evidence.
               Choose how you want to start:
@@ -189,17 +212,26 @@ export function SetupTab({
           {controlsCount > 0 && (
             <button
               type="button"
-              className="ct-btn ct-btn-secondary"
+              className="ct-btn ct-btn-primary"
               onClick={() => onNavigateTab('overview')}
             >
-              View {controlsCount} Active Control{controlsCount === 1 ? '' : 's'} →
+              <Icon name="shield" size={14} />
+              <span>
+                View {controlsCount} Active Control{controlsCount === 1 ? '' : 's'}
+              </span>
+              <Icon name="arrowRight" size={13} />
             </button>
           )}
         </div>
 
         <div className="ct-path-grid">
-          <div className="ct-path-card">
-            <span className="ct-pill ct-pill-neutral">Fast Path · ~3 mins</span>
+          <div className="ct-path-card ct-ls-path-blue">
+            <div className="ct-ls-path-top">
+              <span className="ct-ls-path-ico ct-ls-ico-blue">
+                <Icon name="zap" size={15} />
+              </span>
+              <span className="ct-pill ct-pill-neutral">Fast Path · ~3 mins</span>
+            </div>
             <h3>1. Load Sample Pack</h3>
             <p className="ct-small ct-muted">
               Install real Jira issues, Confluence policy pages, Evidence Ledger PRs, and
@@ -211,16 +243,28 @@ export function SetupTab({
               disabled={packBusy !== null || !packProjectKey}
               onClick={() => void handleInstallSamplePack()}
             >
-              {packBusy === 'install'
-                ? 'Installing Pack...'
-                : packHealth?.installed
-                  ? 'Verify / Repair Sample Pack'
-                  : 'Load Sample Pack Below'}
+              {packBusy === 'install' ? (
+                <Spinner size="xs" light />
+              ) : (
+                <Icon name="play" size={12} />
+              )}
+              <span>
+                {packBusy === 'install'
+                  ? 'Installing Pack...'
+                  : packHealth?.installed
+                    ? 'Verify / Repair Sample Pack'
+                    : 'Load Sample Pack Below'}
+              </span>
             </button>
           </div>
 
-          <div className="ct-path-card">
-            <span className="ct-pill ct-pill-pass">Engine Path · Live Jira</span>
+          <div className="ct-path-card ct-ls-path-green">
+            <div className="ct-ls-path-top">
+              <span className="ct-ls-path-ico ct-ls-ico-green">
+                <Icon name="shield" size={15} />
+              </span>
+              <span className="ct-pill ct-pill-pass">Engine Path · Live Jira</span>
+            </div>
             <h3>2. Evaluate My Jira Project</h3>
             <p className="ct-small ct-muted">
               Pick any Jira project on this site, preview exact matched issue counts, dry-run
@@ -231,12 +275,18 @@ export function SetupTab({
               className="ct-btn ct-btn-secondary ct-btn-xs ct-mt-8"
               onClick={() => onNavigateTab('create', 'jira')}
             >
-              Create Control on My Project →
+              <span>Create Control on My Project</span>
+              <Icon name="arrowRight" size={12} />
             </button>
           </div>
 
-          <div className="ct-path-card">
-            <span className="ct-pill ct-pill-warn">Cross-System · Evidence Ledger</span>
+          <div className="ct-path-card ct-ls-path-amber">
+            <div className="ct-ls-path-top">
+              <span className="ct-ls-path-ico ct-ls-ico-amber">
+                <Icon name="database" size={15} />
+              </span>
+              <span className="ct-pill ct-pill-warn">Cross-System · Evidence Ledger</span>
+            </div>
             <h3>3. Import Evidence</h3>
             <p className="ct-small ct-muted">
               Paste or upload pull-request or access-review JSON/CSV bundles (or connect live
@@ -247,7 +297,8 @@ export function SetupTab({
               className="ct-btn ct-btn-secondary ct-btn-xs ct-mt-8"
               onClick={() => onNavigateTab('ledger')}
             >
-              Open Evidence Ledger →
+              <span>Open Evidence Ledger</span>
+              <Icon name="arrowRight" size={12} />
             </button>
           </div>
         </div>
@@ -263,7 +314,7 @@ export function SetupTab({
                 <span
                   className={`ct-pill ${packHealth.healthy ? 'ct-pill-pass' : 'ct-pill-warn'}`}
                 >
-                  {packHealth.healthy ? 'Installed & Healthy' : 'Installed — Repair Available'}
+                  {packHealth.healthy ? '✓ Installed & Healthy' : 'Installed — Repair Available'}
                 </span>
               ) : (
                 <span className="ct-pill ct-pill-neutral">Not Installed</span>
@@ -281,7 +332,12 @@ export function SetupTab({
             disabled={packBusy !== null}
             onClick={() => void handleCheckHealth()}
           >
-            {packBusy === 'health' ? 'Checking...' : 'Check Pack Health'}
+            {packBusy === 'health' ? (
+              <Spinner size="xs" />
+            ) : (
+              <Icon name="refresh" size={12} />
+            )}
+            <span>{packBusy === 'health' ? 'Checking...' : 'Check Pack Health'}</span>
           </button>
         </div>
 
@@ -330,13 +386,20 @@ export function SetupTab({
             disabled={packBusy !== null || !packProjectKey}
             onClick={() => void handleInstallSamplePack()}
           >
-            {packBusy === 'install'
-              ? 'Installing & Verifying...'
-              : packHealth?.installed
-                ? packHealth.healthy
-                  ? 'Re-Verify Sample Pack (Idempotent)'
-                  : 'Repair Missing Pack Objects'
-                : 'Load Sample Pack (1-Click)'}
+            {packBusy === 'install' ? (
+              <Spinner size="xs" light />
+            ) : (
+              <Icon name="zap" size={13} />
+            )}
+            <span>
+              {packBusy === 'install'
+                ? 'Installing & Verifying...'
+                : packHealth?.installed
+                  ? packHealth.healthy
+                    ? 'Re-Verify Sample Pack (Idempotent)'
+                    : 'Repair Missing Pack Objects'
+                  : 'Load Sample Pack (1-Click)'}
+            </span>
           </button>
 
           {packHealth?.installed && !confirmResetPack && (
@@ -370,7 +433,10 @@ export function SetupTab({
                 disabled={packBusy !== null}
                 onClick={() => void handleResetSamplePack()}
               >
-                {packBusy === 'reset' ? 'Resetting...' : 'Yes, Remove Pack Objects Only'}
+                {packBusy === 'reset' && <Spinner size="xs" light />}
+                <span>
+                  {packBusy === 'reset' ? 'Resetting...' : 'Yes, Remove Pack Objects Only'}
+                </span>
               </button>
               <button
                 type="button"
@@ -387,20 +453,30 @@ export function SetupTab({
         {/* Manifest & Health Summary */}
         {packHealth?.installed && packHealth.manifest && (
           <div className="ct-subbox ct-mt-12">
-            <div className="ct-small">
-              <strong>
-                Manifest ({packHealth.manifest.packId} v{packHealth.manifest.packVersion}):
-              </strong>{' '}
-              Project <strong>{packHealth.manifest.projectKey}</strong>
-              {packHealth.manifest.confluenceSpaceKey
-                ? ` · Space ${packHealth.manifest.confluenceSpaceKey}`
-                : ''}{' '}
-              · {packHealth.manifest.jiraIssueKeys.length} Jira issues ·{' '}
-              {packHealth.manifest.confluencePageIds.length} Confluence pages ·{' '}
-              {packHealth.ledgerRecordCount} ledger PRs ·{' '}
-              {packHealth.manifest.controlIds.length} controls · Installed{' '}
-              {formatDateTime(packHealth.manifest.installedAt)} by{' '}
-              {packHealth.manifest.installedBy}
+            <div className="ct-badge-row" style={{ marginTop: 0 }}>
+              <span className="ct-pill ct-pill-neutral">
+                {packHealth.manifest.packId} v{packHealth.manifest.packVersion}
+              </span>
+              <span className="ct-pill ct-pill-pass">
+                Jira: {packHealth.manifest.projectKey} ({packHealth.manifest.jiraIssueKeys.length}{' '}
+                issues)
+              </span>
+              {packHealth.manifest.confluenceSpaceKey && (
+                <span className="ct-pill ct-pill-pass">
+                  Confluence: {packHealth.manifest.confluenceSpaceKey} (
+                  {packHealth.manifest.confluencePageIds.length} pages)
+                </span>
+              )}
+              <span className="ct-pill ct-pill-neutral">
+                {packHealth.ledgerRecordCount} ledger PRs
+              </span>
+              <span className="ct-pill ct-pill-neutral">
+                {packHealth.manifest.controlIds.length} controls
+              </span>
+            </div>
+            <div className="ct-small ct-muted ct-mt-8">
+              Installed {formatDateTime(packHealth.manifest.installedAt)} by{' '}
+              <strong>{packHealth.manifest.installedBy}</strong>
             </div>
             {packHealth.notes.length > 0 && (
               <ul className="ct-list ct-small ct-muted ct-mt-4">
@@ -438,8 +514,8 @@ export function SetupTab({
                 }`}
               >
                 {packInstallResult.verified
-                  ? 'Golden Verification Passed'
-                  : 'Sample Pack Verification Failed'}
+                  ? '✓ Golden Verification Passed'
+                  : '✕ Sample Pack Verification Failed'}
               </span>
             </div>
 
@@ -505,7 +581,7 @@ export function SetupTab({
                           <span
                             className={`ct-pill ${v.matched ? 'ct-pill-pass' : 'ct-pill-fail'}`}
                           >
-                            {v.matched ? 'Verified' : 'Mismatch'}
+                            {v.matched ? '✓ Verified' : '✕ Mismatch'}
                           </span>
                         </td>
                         <td className="ct-small">
@@ -522,7 +598,8 @@ export function SetupTab({
                             className="ct-btn ct-btn-secondary ct-btn-xs"
                             onClick={() => onOpenControl(v.controlId)}
                           >
-                            Inspect →
+                            <Icon name="eye" size={12} />
+                            <span>Inspect</span>
                           </button>
                         </td>
                       </tr>
@@ -577,6 +654,7 @@ export function LedgerTab({
   onReloadLedger,
   onBanner,
 }: LedgerTabProps): React.ReactElement {
+  const [ledgerView, setLedgerView] = useState<'records' | 'import'>('records');
   const [ledgerBusy, setLedgerBusy] = useState<'import' | 'manual' | 'delete' | null>(null);
   const [confirmDeleteLedgerId, setConfirmDeleteLedgerId] = useState<string | null>(null);
   const [importFormat, setImportFormat] = useState<'json' | 'csv'>('json');
@@ -727,6 +805,7 @@ export function LedgerTab({
       tone: 'success',
       text: `Imported ${importFormat.toUpperCase()} into "${res.data.ledgerId}": ${res.data.importedCount} created, ${res.data.updatedCount} updated (mode: imported).`,
     });
+    setLedgerView('records');
     await onReloadLedger(selectedLedgerFilter || undefined);
   };
 
@@ -861,6 +940,7 @@ export function LedgerTab({
     }
 
     setShowManualForm(false);
+    setLedgerView('records');
     onBanner({
       tone: 'success',
       text: `Saved "${res.data.recordId}" in "${res.data.ledgerId}" (mode: manual, edited by ${res.data.record.provenance.editedBy ?? 'you'}). Run Live Recheck on C2 controls to see the diff.`,
@@ -905,16 +985,27 @@ export function LedgerTab({
     await onReloadLedger();
   };
 
+  const totalRecords = ledgers.reduce((s, l) => s + l.recordCount, 0);
+
   return (
     <section className="ct-section">
-      {/* Ledger Summaries */}
+      <style>{LEDGER_SETUP_STYLES}</style>
+
+      {ledgerBusy === 'import' && (
+        <LoadingPulseBanner
+          title={`Validating & importing ${importFormat.toUpperCase()} evidence batch...`}
+          subtitle="Enforcing atomic schema validation and four-outcome approval fidelity before writing to tenant storage."
+        />
+      )}
+
+      {/* Header & Compact Sub-Navigation Switcher */}
       <div className="ct-card">
         <div className="ct-card-head">
           <div>
             <h2>User-Owned Evidence Ledger</h2>
-            <p className="ct-small ct-muted">
-              Import PR / code change or quarterly access-review JSON/CSV bundles, or enter records
-              manually. Imported and manual evidence caps control confidence at{' '}
+            <p className="ct-small ct-muted ct-mt-4">
+              Import PR / code change or quarterly access-review JSON/CSV bundles, or enter
+              records manually. Imported and manual evidence caps control confidence at{' '}
               <strong>Moderate</strong> transparently.
             </p>
           </div>
@@ -922,90 +1013,126 @@ export function LedgerTab({
             <button
               type="button"
               className="ct-btn ct-btn-secondary"
+              disabled={loadingLedger}
               onClick={() => void onReloadLedger(selectedLedgerFilter || undefined)}
             >
-              Refresh
+              {loadingLedger ? <Spinner size="xs" /> : <Icon name="refresh" size={14} />}
+              <span>{loadingLedger ? 'Refreshing...' : 'Refresh'}</span>
             </button>
             <button
               type="button"
               className="ct-btn ct-btn-primary"
               onClick={() => openManualEditorForRecord()}
             >
-              + Add Manual PR / Change
+              <Icon name="plus" size={14} />
+              <span>Add Manual PR / Change</span>
             </button>
           </div>
         </div>
 
-        {loadingLedger ? (
-          <p className="ct-muted">Loading evidence ledgers...</p>
-        ) : ledgers.length === 0 ? (
-          <p className="ct-muted ct-small">
-            No evidence ledgers yet. Import a JSON/CSV batch or add a manual change record below.
-          </p>
-        ) : (
-          <div className="ct-chip-row">
-            <button
-              type="button"
-              className={`ct-btn ct-btn-xs ${
-                selectedLedgerFilter === '' ? 'ct-btn-primary' : 'ct-btn-secondary'
-              }`}
-              onClick={() => {
-                onSelectLedgerFilter('');
-                void onReloadLedger();
-              }}
-            >
-              All Ledgers ({ledgers.reduce((s, l) => s + l.recordCount, 0)})
-            </button>
-            {ledgers.map((l) => (
-              <div key={l.ledgerId} className="ct-ledger-chip">
+        {/* Workspace Mode Switcher — Avoids Vertical Scrolling */}
+        <div className="ct-ls-segmented" role="tablist" aria-label="Evidence Ledger views">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={ledgerView === 'records'}
+            className={`ct-ls-seg-btn ${ledgerView === 'records' ? 'ct-ls-seg-active' : ''}`}
+            onClick={() => setLedgerView('records')}
+          >
+            <Icon name="database" size={14} />
+            <span>Stored Records ({totalRecords})</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={ledgerView === 'import'}
+            className={`ct-ls-seg-btn ${ledgerView === 'import' ? 'ct-ls-seg-active' : ''}`}
+            onClick={() => setLedgerView('import')}
+          >
+            <Icon name="file" size={14} />
+            <span>Import JSON / CSV Batch</span>
+          </button>
+        </div>
+
+        {/* Ledger Filter Chips */}
+        {ledgerView === 'records' && (
+          <div className="ct-mt-12">
+            {loadingLedger && ledgers.length === 0 ? (
+              <div className="ct-small ct-muted" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <Spinner size="xs" />
+                <span>Loading evidence ledgers...</span>
+              </div>
+            ) : ledgers.length === 0 ? (
+              <p className="ct-muted ct-small">
+                No evidence ledgers yet. Switch to <strong>Import JSON / CSV Batch</strong> or
+                click <strong>Add Manual PR / Change</strong> above.
+              </p>
+            ) : (
+              <div className="ct-chip-row">
                 <button
                   type="button"
                   className={`ct-btn ct-btn-xs ${
-                    selectedLedgerFilter === l.ledgerId
-                      ? 'ct-btn-primary'
-                      : 'ct-btn-secondary'
+                    selectedLedgerFilter === '' ? 'ct-btn-primary' : 'ct-btn-secondary'
                   }`}
                   onClick={() => {
-                    onSelectLedgerFilter(l.ledgerId);
-                    void onReloadLedger(l.ledgerId);
+                    onSelectLedgerFilter('');
+                    void onReloadLedger();
                   }}
                 >
-                  {l.ledgerId} ({l.recordCount}) · {l.modes.join('/')}
+                  All Ledgers ({totalRecords})
                 </button>
-                {confirmDeleteLedgerId === l.ledgerId ? (
-                  <>
+                {ledgers.map((l) => (
+                  <div key={l.ledgerId} className="ct-ledger-chip">
                     <button
                       type="button"
-                      className="ct-btn ct-btn-danger ct-btn-xs"
-                      disabled={ledgerBusy === 'delete'}
-                      onClick={() => void handleDeleteLedger(l.ledgerId)}
+                      className={`ct-btn ct-btn-xs ${
+                        selectedLedgerFilter === l.ledgerId
+                          ? 'ct-btn-primary'
+                          : 'ct-btn-secondary'
+                      }`}
+                      onClick={() => {
+                        onSelectLedgerFilter(l.ledgerId);
+                        void onReloadLedger(l.ledgerId);
+                      }}
                     >
-                      Confirm
+                      {l.ledgerId} ({l.recordCount}) · {l.modes.join('/')}
                     </button>
-                    <button
-                      type="button"
-                      className="ct-btn-link"
-                      onClick={() => setConfirmDeleteLedgerId(null)}
-                    >
-                      Cancel
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    className="ct-btn-link"
-                    onClick={() => setConfirmDeleteLedgerId(l.ledgerId)}
-                  >
-                    Delete
-                  </button>
-                )}
+                    {confirmDeleteLedgerId === l.ledgerId ? (
+                      <>
+                        <button
+                          type="button"
+                          className="ct-btn ct-btn-danger ct-btn-xs"
+                          disabled={ledgerBusy === 'delete'}
+                          onClick={() => void handleDeleteLedger(l.ledgerId)}
+                        >
+                          {ledgerBusy === 'delete' ? <Spinner size="xs" light /> : 'Confirm'}
+                        </button>
+                        <button
+                          type="button"
+                          className="ct-btn-link"
+                          onClick={() => setConfirmDeleteLedgerId(null)}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="ct-btn-link"
+                        onClick={() => setConfirmDeleteLedgerId(l.ledgerId)}
+                      >
+                        Delete
+                      </button>
+                    )}
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
           </div>
         )}
       </div>
 
-      {/* Manual PR / Change Editor Form */}
+      {/* Top-Mounted Manual PR / Change Editor Form */}
       {showManualForm && (
         <form
           className="ct-card ct-plan-box"
@@ -1201,7 +1328,14 @@ export function LedgerTab({
               className="ct-btn ct-btn-primary"
               disabled={ledgerBusy !== null}
             >
-              {ledgerBusy === 'manual' ? 'Saving...' : 'Save Manual Evidence Record'}
+              {ledgerBusy === 'manual' ? (
+                <Spinner size="xs" light />
+              ) : (
+                <Icon name="check" size={14} />
+              )}
+              <span>
+                {ledgerBusy === 'manual' ? 'Saving...' : 'Save Manual Evidence Record'}
+              </span>
             </button>
             <button
               type="button"
@@ -1214,263 +1348,308 @@ export function LedgerTab({
         </form>
       )}
 
-      {/* JSON / CSV Batch Importer (F11 / WP27) */}
-      <form className="ct-card" onSubmit={(e) => void handleImportLedgerBatch(e)}>
-        <div className="ct-card-head">
-          <div>
-            <h3>Import Evidence Batch (JSON or CSV)</h3>
-            <p className="ct-small ct-muted">
-              Paste or upload a JSON array or RFC-4180 CSV of pull requests (C2) or system access
-              reviews (C5). Invalid batches are rejected atomically with row-level errors before
-              writing.
-            </p>
-          </div>
-          <div className="ct-btn-row">
-            <button
-              type="button"
-              className={`ct-btn ct-btn-xs ${
-                importFormat === 'json' ? 'ct-btn-primary' : 'ct-btn-secondary'
-              }`}
-              onClick={() => setImportFormat('json')}
-            >
-              JSON Format
-            </button>
-            <button
-              type="button"
-              className={`ct-btn ct-btn-xs ${
-                importFormat === 'csv' ? 'ct-btn-primary' : 'ct-btn-secondary'
-              }`}
-              onClick={() => setImportFormat('csv')}
-            >
-              CSV Format
-            </button>
-            {importFormat === 'json' ? (
+      {/* VIEW A: JSON / CSV BATCH IMPORTER */}
+      {ledgerView === 'import' && (
+        <form className="ct-card" onSubmit={(e) => void handleImportLedgerBatch(e)}>
+          <div className="ct-card-head">
+            <div>
+              <h3>Import Evidence Batch (JSON or CSV)</h3>
+              <p className="ct-small ct-muted">
+                Paste or upload a JSON array or RFC-4180 CSV of pull requests (C2) or system
+                access reviews (C5). Invalid batches are rejected atomically with row-level
+                errors before writing.
+              </p>
+            </div>
+            <div className="ct-btn-row">
               <button
                 type="button"
-                className="ct-btn ct-btn-secondary ct-btn-xs"
-                onClick={handleInsertExamplePrBatch}
+                className={`ct-btn ct-btn-xs ${
+                  importFormat === 'json' ? 'ct-btn-primary' : 'ct-btn-secondary'
+                }`}
+                onClick={() => setImportFormat('json')}
               >
-                Insert Example PR JSON
+                JSON Format
               </button>
+              <button
+                type="button"
+                className={`ct-btn ct-btn-xs ${
+                  importFormat === 'csv' ? 'ct-btn-primary' : 'ct-btn-secondary'
+                }`}
+                onClick={() => setImportFormat('csv')}
+              >
+                CSV Format
+              </button>
+              {importFormat === 'json' ? (
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-ghost-accent ct-btn-xs"
+                  onClick={handleInsertExamplePrBatch}
+                >
+                  Insert Example PR JSON
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-ghost-accent ct-btn-xs"
+                    onClick={handleInsertExamplePrCsv}
+                  >
+                    Insert PR CSV
+                  </button>
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-ghost-accent ct-btn-xs"
+                    onClick={handleInsertExampleAccessReviewCsv}
+                  >
+                    Insert C5 Access Review CSV
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="ct-form-grid">
+            <label className="ct-field">
+              <span>Target Ledger ID</span>
+              <input
+                type="text"
+                required
+                value={importLedgerId}
+                onChange={(e) => setImportLedgerId(e.target.value)}
+                placeholder={
+                  importFormat === 'csv' ? 'quarterly-access-reviews' : 'auth-changes'
+                }
+              />
+            </label>
+
+            <label className="ct-field">
+              <span>Upload .json or .csv File (optional)</span>
+              <input
+                type="file"
+                accept=".json,.csv,.txt,application/json,text/csv"
+                onChange={handleUploadLedgerFile}
+              />
+            </label>
+
+            {importFormat === 'json' ? (
+              <label className="ct-field ct-field-full">
+                <span>JSON Payload</span>
+                <textarea
+                  rows={8}
+                  value={importJsonText}
+                  onChange={(e) => setImportJsonText(e.target.value)}
+                  placeholder='[{"changeId":"PR-101","repository":"identity-service","title":"...","changedPaths":["auth/login.ts"],"linkedJiraKeys":["KAN-1"],"approvals":[]}]'
+                />
+              </label>
             ) : (
-              <>
-                <button
-                  type="button"
-                  className="ct-btn ct-btn-secondary ct-btn-xs"
-                  onClick={handleInsertExamplePrCsv}
-                >
-                  Insert PR CSV
-                </button>
-                <button
-                  type="button"
-                  className="ct-btn ct-btn-secondary ct-btn-xs"
-                  onClick={handleInsertExampleAccessReviewCsv}
-                >
-                  Insert C5 Access Review CSV
-                </button>
-              </>
+              <label className="ct-field ct-field-full">
+                <span>
+                  CSV Payload (approvals: blank = unknown, <code>none</code> = 0 approvals, or{' '}
+                  <code>user|group|isoTime</code>)
+                </span>
+                <textarea
+                  rows={8}
+                  value={importCsvText}
+                  onChange={(e) => setImportCsvText(e.target.value)}
+                  placeholder="kind,recordId,recordType,subject,occurredAt,reviewer,status"
+                />
+              </label>
             )}
           </div>
-        </div>
 
-        <div className="ct-form-grid">
-          <label className="ct-field">
-            <span>Target Ledger ID</span>
-            <input
-              type="text"
-              required
-              value={importLedgerId}
-              onChange={(e) => setImportLedgerId(e.target.value)}
-              placeholder={
-                importFormat === 'csv' ? 'quarterly-access-reviews' : 'auth-changes'
+          <div className="ct-btn-row ct-mt-12">
+            <button
+              type="submit"
+              className="ct-btn ct-btn-primary"
+              disabled={
+                ledgerBusy !== null ||
+                !(importFormat === 'csv' ? importCsvText.trim() : importJsonText.trim())
               }
-            />
-          </label>
-
-          <label className="ct-field">
-            <span>Upload .json or .csv File (optional)</span>
-            <input
-              type="file"
-              accept=".json,.csv,.txt,application/json,text/csv"
-              onChange={handleUploadLedgerFile}
-            />
-          </label>
-
-          {importFormat === 'json' ? (
-            <label className="ct-field ct-field-full">
-              <span>JSON Payload</span>
-              <textarea
-                rows={7}
-                value={importJsonText}
-                onChange={(e) => setImportJsonText(e.target.value)}
-                placeholder='[{"changeId":"PR-101","repository":"identity-service","title":"...","changedPaths":["auth/login.ts"],"linkedJiraKeys":["KAN-1"],"approvals":[]}]'
-              />
-            </label>
-          ) : (
-            <label className="ct-field ct-field-full">
+            >
+              {ledgerBusy === 'import' ? (
+                <Spinner size="xs" light />
+              ) : (
+                <Icon name="check" size={14} />
+              )}
               <span>
-                CSV Payload (approvals: blank = unknown, <code>none</code> = 0 approvals, or{' '}
-                <code>user|group|isoTime</code>)
+                {ledgerBusy === 'import'
+                  ? 'Importing...'
+                  : `Validate & Import ${importFormat.toUpperCase()}`}
               </span>
-              <textarea
-                rows={7}
-                value={importCsvText}
-                onChange={(e) => setImportCsvText(e.target.value)}
-                placeholder="kind,recordId,recordType,subject,occurredAt,reviewer,status"
-              />
-            </label>
-          )}
-        </div>
+            </button>
+          </div>
+        </form>
+      )}
 
-        <div className="ct-btn-row ct-mt-12">
-          <button
-            type="submit"
-            className="ct-btn ct-btn-primary"
-            disabled={
-              ledgerBusy !== null ||
-              !(importFormat === 'csv' ? importCsvText.trim() : importJsonText.trim())
-            }
-          >
-            {ledgerBusy === 'import'
-              ? 'Importing...'
-              : `Validate & Import ${importFormat.toUpperCase()}`}
-          </button>
-        </div>
-      </form>
+      {/* VIEW B: STORED LEDGER RECORDS TABLE */}
+      {ledgerView === 'records' && (
+        <div className="ct-card">
+          <div className="ct-card-head">
+            <h3>
+              Stored Ledger Records ({ledgerRecords.length})
+              {selectedLedgerFilter ? ` — ${selectedLedgerFilter}` : ''}
+            </h3>
+            <button
+              type="button"
+              className="ct-btn ct-btn-ghost-accent ct-btn-xs"
+              onClick={() => setLedgerView('import')}
+            >
+              <Icon name="file" size={12} />
+              <span>Import JSON / CSV</span>
+            </button>
+          </div>
 
-      {/* Stored Ledger Records Table */}
-      <div className="ct-card">
-        <h3>
-          Stored Ledger Records ({ledgerRecords.length})
-          {selectedLedgerFilter ? ` — ${selectedLedgerFilter}` : ''}
-        </h3>
-        {ledgerRecords.length === 0 ? (
-          <p className="ct-muted ct-small">No records in this view yet.</p>
-        ) : (
-          <div className="ct-table-wrap">
-            <table className="ct-table">
-              <thead>
-                <tr>
-                  <th>Record</th>
-                  <th>Repository &amp; Paths</th>
-                  <th>Linked Jira Keys</th>
-                  <th>Approvals &amp; Checks</th>
-                  <th>Provenance</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {ledgerRecords.map((env) => {
-                  const rec = env.record;
-                  return (
-                    <tr key={`${env.ledgerId}:${env.recordId}`}>
-                      <td>
-                        <div className="ct-bold">{env.recordId}</div>
-                        <div className="ct-small ct-muted">
-                          {rec.title ?? rec.subject ?? '—'}
-                        </div>
-                        <div className="ct-small ct-muted">Ledger: {env.ledgerId}</div>
-                      </td>
-                      <td className="ct-small">
-                        <div>
-                          <strong>{rec.repository ?? rec.recordType ?? '—'}</strong>
-                        </div>
-                        {rec.changedPaths && rec.changedPaths.length > 0 && (
-                          <div className="ct-muted">{rec.changedPaths.join(', ')}</div>
-                        )}
-                      </td>
-                      <td className="ct-small">
-                        {rec.linkedJiraKeys && rec.linkedJiraKeys.length > 0 ? (
-                          rec.linkedJiraKeys.join(', ')
-                        ) : (
-                          <span className="ct-text-fail">None</span>
-                        )}
-                      </td>
-                      <td className="ct-small">
-                        {rec.kind === 'change' ? (
-                          <>
-                            <div>
-                              Approvals:{' '}
-                              {rec.approvals === undefined ? (
-                                <span className="ct-text-warn">Absent (unknown)</span>
-                              ) : rec.approvals.length === 0 ? (
-                                <span className="ct-text-fail">0 (fail)</span>
-                              ) : (
-                                rec.approvals
-                                  .map((a) => `${a.by}${a.group ? ` (${a.group})` : ''}`)
-                                  .join(', ')
-                              )}
-                            </div>
-                            <div className="ct-muted">
-                              Checks:{' '}
-                              {rec.checks && rec.checks.length > 0
-                                ? rec.checks.map((c) => `${c.name}:${c.status}`).join(', ')
-                                : 'Absent (unknown)'}
-                            </div>
-                          </>
-                        ) : (
-                          <span>{rec.occurredAt ? formatDateTime(rec.occurredAt) : '—'}</span>
-                        )}
-                      </td>
-                      <td>
-                        <div className="ct-badge-row" style={{ marginTop: 0 }}>
-                          <span
-                            className={`ct-pill ${
-                              rec.provenance.mode === 'manual'
-                                ? 'ct-pill-warn'
-                                : 'ct-pill-neutral'
-                            }`}
-                          >
-                            {rec.provenance.mode}
-                          </span>
-                          {(rec.provenance.displayTags ?? []).map((tag) => (
-                            <span key={tag} className="ct-pill ct-state-blocked">
-                              {tag}
-                            </span>
-                          ))}
-                        </div>
-                        {rec.provenance.editedBy && (
-                          <div className="ct-small ct-muted ct-mt-4">
-                            By {rec.provenance.editedBy}
+          {loadingLedger && ledgerRecords.length === 0 ? (
+            <SkeletonTable rows={4} />
+          ) : ledgerRecords.length === 0 ? (
+            <div className="ct-empty">
+              <h3>No records in this ledger view yet</h3>
+              <p className="ct-muted">
+                Import a PR or quarterly Access Review JSON/CSV batch, or enter a manual record.
+              </p>
+              <div className="ct-btn-row" style={{ justifyContent: 'center' }}>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-primary"
+                  onClick={() => setLedgerView('import')}
+                >
+                  Open JSON / CSV Importer
+                </button>
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary"
+                  onClick={() => openManualEditorForRecord()}
+                >
+                  + Add Manual PR / Change
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="ct-table-wrap">
+              <table className="ct-table">
+                <thead>
+                  <tr>
+                    <th>Record</th>
+                    <th>Repository &amp; Paths</th>
+                    <th>Linked Jira Keys</th>
+                    <th>Approvals &amp; Checks</th>
+                    <th>Provenance</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {ledgerRecords.map((env) => {
+                    const rec = env.record;
+                    return (
+                      <tr key={`${env.ledgerId}:${env.recordId}`}>
+                        <td>
+                          <div className="ct-bold">{env.recordId}</div>
+                          <div className="ct-small ct-muted">
+                            {rec.title ?? rec.subject ?? '—'}
                           </div>
-                        )}
-                        <div className="ct-small ct-muted">
-                          {formatDateTime(
-                            rec.provenance.lastEditedAt ?? rec.provenance.capturedAt
+                          <div className="ct-small ct-muted">Ledger: {env.ledgerId}</div>
+                        </td>
+                        <td className="ct-small">
+                          <div>
+                            <strong>{rec.repository ?? rec.recordType ?? '—'}</strong>
+                          </div>
+                          {rec.changedPaths && rec.changedPaths.length > 0 && (
+                            <div className="ct-muted">{rec.changedPaths.join(', ')}</div>
                           )}
-                        </div>
-                      </td>
-                      <td>
-                        <div className="ct-btn-row">
-                          {rec.kind === 'change' && (
+                        </td>
+                        <td className="ct-small">
+                          {rec.linkedJiraKeys && rec.linkedJiraKeys.length > 0 ? (
+                            rec.linkedJiraKeys.join(', ')
+                          ) : (
+                            <span className="ct-text-fail">None</span>
+                          )}
+                        </td>
+                        <td className="ct-small">
+                          {rec.kind === 'change' ? (
+                            <>
+                              <div>
+                                Approvals:{' '}
+                                {rec.approvals === undefined ? (
+                                  <span className="ct-text-warn">Absent (unknown)</span>
+                                ) : rec.approvals.length === 0 ? (
+                                  <span className="ct-text-fail">0 (fail)</span>
+                                ) : (
+                                  rec.approvals
+                                    .map((a) => `${a.by}${a.group ? ` (${a.group})` : ''}`)
+                                    .join(', ')
+                                )}
+                              </div>
+                              <div className="ct-muted">
+                                Checks:{' '}
+                                {rec.checks && rec.checks.length > 0
+                                  ? rec.checks.map((c) => `${c.name}:${c.status}`).join(', ')
+                                  : 'Absent (unknown)'}
+                              </div>
+                            </>
+                          ) : (
+                            <span>{rec.occurredAt ? formatDateTime(rec.occurredAt) : '—'}</span>
+                          )}
+                        </td>
+                        <td>
+                          <div className="ct-badge-row" style={{ marginTop: 0 }}>
+                            <span
+                              className={`ct-pill ${
+                                rec.provenance.mode === 'manual'
+                                  ? 'ct-pill-warn'
+                                  : 'ct-pill-neutral'
+                              }`}
+                            >
+                              {rec.provenance.mode}
+                            </span>
+                            {(rec.provenance.displayTags ?? []).map((tag) => (
+                              <span key={tag} className="ct-pill ct-state-blocked">
+                                {tag}
+                              </span>
+                            ))}
+                          </div>
+                          {rec.provenance.editedBy && (
+                            <div className="ct-small ct-muted ct-mt-4">
+                              By {rec.provenance.editedBy}
+                            </div>
+                          )}
+                          <div className="ct-small ct-muted">
+                            {formatDateTime(
+                              rec.provenance.lastEditedAt ?? rec.provenance.capturedAt
+                            )}
+                          </div>
+                        </td>
+                        <td>
+                          <div className="ct-btn-row">
+                            {rec.kind === 'change' && (
+                              <button
+                                type="button"
+                                className="ct-btn ct-btn-secondary ct-btn-xs"
+                                onClick={() => openManualEditorForRecord(env)}
+                              >
+                                Edit
+                              </button>
+                            )}
                             <button
                               type="button"
-                              className="ct-btn ct-btn-secondary ct-btn-xs"
-                              onClick={() => openManualEditorForRecord(env)}
+                              className="ct-btn-link"
+                              disabled={ledgerBusy === 'delete'}
+                              onClick={() =>
+                                void handleDeleteLedgerRecord(env.ledgerId, env.recordId)
+                              }
                             >
-                              Edit
+                              Delete
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            className="ct-btn-link"
-                            disabled={ledgerBusy === 'delete'}
-                            onClick={() =>
-                              void handleDeleteLedgerRecord(env.ledgerId, env.recordId)
-                            }
-                          >
-                            Delete
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 }
@@ -1488,6 +1667,25 @@ export interface AuditTabProps {
   onBanner: (banner: BannerMessage) => void;
 }
 
+function auditEventPillClass(eventType: string): string {
+  const lower = eventType.toLowerCase();
+  if (lower.includes('fail') || lower.includes('deleted') || lower.includes('reject')) {
+    return 'ct-pill-fail';
+  }
+  if (lower.includes('drift') || lower.includes('cancel') || lower.includes('unavailable')) {
+    return 'ct-pill-warn';
+  }
+  if (
+    lower.includes('completed') ||
+    lower.includes('created') ||
+    lower.includes('approved') ||
+    lower.includes('imported')
+  ) {
+    return 'ct-pill-pass';
+  }
+  return 'ct-pill-neutral';
+}
+
 export function AuditTab({
   controls,
   auditEvents,
@@ -1497,12 +1695,23 @@ export function AuditTab({
   onBanner,
 }: AuditTabProps): React.ReactElement {
   const [exportedAuditJson, setExportedAuditJson] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [searchText, setSearchText] = useState('');
+
+  const handleRefresh = async (controlId?: string) => {
+    setRefreshing(true);
+    await onReloadAudit(controlId);
+    setRefreshing(false);
+  };
 
   const handleExportAudit = async () => {
+    setExporting(true);
     const res = await callResolver<{ filename: string; json: string }>(
       'exportAuditJson',
       auditControlFilter ? { controlId: auditControlFilter } : {}
     );
+    setExporting(false);
     if (!res.ok) {
       onBanner({ tone: 'error', text: `Audit export failed: ${res.error.message}` });
       return;
@@ -1511,18 +1720,46 @@ export function AuditTab({
     triggerFileDownload(res.data.filename, res.data.json, 'application/json');
   };
 
+  const visibleEvents = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    if (!q) return auditEvents;
+    return auditEvents.filter((ev) =>
+      [ev.type, ev.actor, ev.controlId ?? '', ev.target ?? '', ev.evaluationId ?? '']
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
+    );
+  }, [auditEvents, searchText]);
+
   return (
     <section className="ct-section">
+      <style>{LEDGER_SETUP_STYLES}</style>
+
       <div className="ct-card">
         <div className="ct-card-head">
-          <h2>Tenant Audit Trail</h2>
+          <div>
+            <h2>Tenant Audit Trail ({visibleEvents.length})</h2>
+            <p className="ct-small ct-muted ct-mt-4">
+              Append-only monthly-partitioned log capturing every evaluation, triage decision,
+              exception lifecycle change, scheduled drift alert, and confirmed write.
+            </p>
+          </div>
           <div className="ct-btn-row">
+            <input
+              type="search"
+              className="ct-ls-search"
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+              placeholder="Search event, actor, or target..."
+              aria-label="Search audit events"
+            />
             <select
+              className="ct-ls-select"
               value={auditControlFilter}
               onChange={(e) => {
                 const val = e.target.value;
                 onChangeControlFilter(val);
-                void onReloadAudit(val || undefined);
+                void handleRefresh(val || undefined);
               }}
             >
               <option value="">All controls</option>
@@ -1535,22 +1772,35 @@ export function AuditTab({
             <button
               type="button"
               className="ct-btn ct-btn-secondary"
-              onClick={() => void onReloadAudit(auditControlFilter || undefined)}
+              disabled={refreshing}
+              onClick={() => void handleRefresh(auditControlFilter || undefined)}
             >
-              Refresh
+              {refreshing ? <Spinner size="xs" /> : <Icon name="refresh" size={14} />}
+              <span>{refreshing ? 'Refreshing...' : 'Refresh'}</span>
             </button>
             <button
               type="button"
               className="ct-btn ct-btn-primary"
+              disabled={exporting}
               onClick={() => void handleExportAudit()}
             >
-              Export JSON
+              {exporting ? <Spinner size="xs" light /> : <Icon name="file" size={14} />}
+              <span>{exporting ? 'Exporting...' : 'Export JSON'}</span>
             </button>
           </div>
         </div>
 
-        {auditEvents.length === 0 ? (
-          <p className="ct-muted">No audit events recorded yet.</p>
+        {refreshing && auditEvents.length === 0 ? (
+          <SkeletonTable rows={5} />
+        ) : visibleEvents.length === 0 ? (
+          <div className="ct-empty">
+            <h3>No matching audit events</h3>
+            <p className="ct-muted">
+              {auditEvents.length === 0
+                ? 'No audit events have been recorded yet.'
+                : 'Try clearing the search text or control filter above.'}
+            </p>
+          </div>
         ) : (
           <div className="ct-table-wrap">
             <table className="ct-table">
@@ -1564,14 +1814,18 @@ export function AuditTab({
                 </tr>
               </thead>
               <tbody>
-                {auditEvents.map((ev) => (
+                {visibleEvents.map((ev) => (
                   <tr key={ev.id}>
                     <td className="ct-small">{formatDateTime(ev.at)}</td>
                     <td>
-                      <span className="ct-pill ct-pill-neutral">{ev.type}</span>
+                      <span className={`ct-pill ${auditEventPillClass(ev.type)}`}>
+                        {ev.type}
+                      </span>
                     </td>
                     <td className="ct-small">{ev.actor}</td>
-                    <td className="ct-small">{ev.controlId ?? '—'}</td>
+                    <td className="ct-small">
+                      {ev.controlId ? <code>{ev.controlId}</code> : '—'}
+                    </td>
                     <td className="ct-small">{ev.target ?? ev.evaluationId ?? '—'}</td>
                   </tr>
                 ))}
@@ -1599,3 +1853,78 @@ export function AuditTab({
     </section>
   );
 }
+
+// ============================================================================
+// 4. Scoped Modern Styles
+// ============================================================================
+
+const LEDGER_SETUP_STYLES = `
+  .ct-ls-path-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    gap: 8px;
+  }
+  .ct-ls-path-ico {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ct-ls-ico-blue { background: #E9F2FF; color: #0C66E4; }
+  .ct-ls-ico-green { background: #DCFFF1; color: #216E4E; }
+  .ct-ls-ico-amber { background: #FFF7D6; color: #974F0C; }
+  .ct-ls-path-blue { border-top: 3px solid #0C66E4; }
+  .ct-ls-path-green { border-top: 3px solid #1F845A; }
+  .ct-ls-path-amber { border-top: 3px solid #D97706; }
+
+  .ct-ls-segmented {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 4px;
+    background: #EFF3F9;
+    border: 1px solid #DCE3EE;
+    border-radius: 10px;
+  }
+  .ct-ls-seg-btn {
+    border: none;
+    background: transparent;
+    color: #44546F;
+    border-radius: 8px;
+    padding: 7px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+  }
+  .ct-ls-seg-btn:hover { color: #091E42; }
+  .ct-ls-seg-active {
+    background: #FFFFFF;
+    color: #0C66E4;
+    box-shadow: 0 2px 6px rgba(9, 30, 66, 0.08);
+  }
+
+  .ct-ls-search, .ct-ls-select {
+    font-family: inherit;
+    font-size: 13px;
+    padding: 7px 10px;
+    border: 1px solid #C6D0DE;
+    border-radius: 8px;
+    background: #FFFFFF;
+    color: #172B4D;
+  }
+  .ct-ls-search { min-width: 190px; }
+  .ct-ls-search:focus, .ct-ls-select:focus {
+    outline: none;
+    border-color: #0C66E4;
+    box-shadow: 0 0 0 3px rgba(12, 102, 228, 0.14);
+  }
+`;

@@ -1,20 +1,26 @@
 /**
- * ControlTrace v3 — Create & Edit Control Builder Tab (WP15D-3)
+ * ControlTrace v3 — Create & Edit Control Builder Studio (UI Batch 5)
  *
  * Self-contained builder for creating version-1 controls and editing existing
- * controls into immutable new versions (`updateControl`).
- *
- * Supported control patterns:
- * - C1: Live Jira Security Issues (R01–R06) with Scope Preview (F02) & Dry-Run (F03)
- * - C2: Cross-System Auth Changes (R09–R14, Live Bitbucket or Evidence Ledger)
- * - C3: Live Confluence Policies (R02 & R07 — allows `0` days for mutation testing)
- * - C4: Resolved Security Incidents (R08 `linked_item_timing`)
- * - C5: System Access Reviews (R07 90-day freshness + R01 reviewer on `ledger`)
- * - P1/P2: `when` predicates, nested `ALL`/`ANY`/`AT_LEAST` groups, and opt-in
- *   Scheduled Drift Detection (`F21`).
+ * controls into immutable new versions (`updateControl`), preserving 100% of
+ * C1–C5, `when` predicates, nested `ALL`/`ANY`/`AT_LEAST` groups, Scope Preview
+ * (F02), Dry-Run Preview (F03), and Scheduled Drift Detection (F21) while
+ * upgrading to:
+ * - Interactive C1–C5 visual template cards with icons and rule badges
+ * - Sticky left Step Sidebar (`01 Identity` -> `04 Drift & Preview`) + "Show All"
+ *   toggle so users can build controls without endless vertical scrolling
+ * - Live orbiting `LoadingPulseBanner`, metadata discovery spinner, button
+ *   spinners, structured Scope Preview table, and `OutcomeMeter` Dry-Run card
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Icon,
+  LoadingPulseBanner,
+  OutcomeMeter,
+  Spinner,
+  type IconName,
+} from './UiPrimitives';
 import {
   CONFIDENCE_LABELS,
   STATE_LABELS,
@@ -30,8 +36,10 @@ import {
 } from './types';
 
 // ============================================================================
-// 1. Local Rule Draft Types & Default Presets
+// 1. Local Rule Draft Types, Template Metadata & Default Presets
 // ============================================================================
+
+type BuilderStepKey = 'identity' | 'scope' | 'rules' | 'monitor';
 
 interface BuilderRuleDraft {
   enabled: boolean;
@@ -76,6 +84,62 @@ export interface ControlBuilderTabProps {
   onSaved: (control: Control, isUpdate: boolean) => Promise<void>;
   onCancelEdit: () => void;
 }
+
+const TEMPLATE_CARDS: {
+  mode: BuilderMode;
+  code: string;
+  title: string;
+  source: string;
+  rulesTag: string;
+  icon: IconName;
+  tone: 'blue' | 'purple' | 'teal' | 'amber' | 'green';
+}[] = [
+  {
+    mode: 'jira',
+    code: 'C1',
+    title: 'Live Jira Issues',
+    source: 'Live Jira REST v3',
+    rulesTag: 'R01–R06',
+    icon: 'shield',
+    tone: 'blue',
+  },
+  {
+    mode: 'change',
+    code: 'C2',
+    title: 'Auth Code Changes',
+    source: 'Bitbucket / Ledger + Jira',
+    rulesTag: 'R09–R14',
+    icon: 'gitBranch',
+    tone: 'purple',
+  },
+  {
+    mode: 'confluence',
+    code: 'C3',
+    title: 'Confluence Policies',
+    source: 'Live Confluence REST v2',
+    rulesTag: 'R02 & R07',
+    icon: 'file',
+    tone: 'teal',
+  },
+  {
+    mode: 'incident',
+    code: 'C4',
+    title: 'Incident Follow-Up',
+    source: 'Live Jira + Links',
+    rulesTag: 'R08 SLA',
+    icon: 'alert',
+    tone: 'amber',
+  },
+  {
+    mode: 'access_review',
+    code: 'C5',
+    title: 'Access Reviews',
+    source: 'Ledger CSV / JSON',
+    rulesTag: 'R07 & R01',
+    icon: 'database',
+    tone: 'green',
+  },
+];
 
 function defaultRuleDrafts(): BuilderRuleDraft[] {
   return [
@@ -300,7 +364,12 @@ export function ControlBuilderTab({
     workspace?.extensionProjectKey || workspace?.projects[0]?.key || '';
   const defaultSpace = workspace?.confluenceSpaces[0]?.key || '';
 
+  // Inner step sidebar state (prevents long-form scrolling, with 1-click Show All)
+  const [activeStep, setActiveStep] = useState<BuilderStepKey>('identity');
+  const [showAllSteps, setShowAllSteps] = useState(false);
+
   const [metadata, setMetadata] = useState<JiraMetadataBundle | null>(null);
+  const [loadingMeta, setLoadingMeta] = useState(false);
   const [builderMode, setBuilderMode] = useState<BuilderMode>(initialMode);
   const [builderName, setBuilderName] = useState(
     'Critical security issues are owned and scheduled'
@@ -356,10 +425,12 @@ export function ControlBuilderTab({
   const [builderBusy, setBuilderBusy] = useState<'preview' | 'dryrun' | 'save' | null>(null);
 
   const loadProjectMetadata = useCallback(async (projectKey?: string) => {
+    setLoadingMeta(true);
     const res = await callResolver<JiraMetadataBundle>(
       'discoverJiraMetadata',
       projectKey ? { projectKey } : {}
     );
+    setLoadingMeta(false);
     if (res.ok) {
       setMetadata(res.data);
     }
@@ -408,6 +479,7 @@ export function ControlBuilderTab({
   useEffect(() => {
     setScopePreview(null);
     setDryRunResult(null);
+    setActiveStep('identity');
 
     if (!editingControl) {
       setBuilderOwner((prev) => prev || workspace?.actor.displayName || '');
@@ -956,6 +1028,7 @@ export function ControlBuilderTab({
 
   const handlePreviewScope = async () => {
     if (!builderProjectKey) {
+      setActiveStep('scope');
       onBanner({ tone: 'warning', text: 'Select a Jira project first.' });
       return;
     }
@@ -987,7 +1060,16 @@ export function ControlBuilderTab({
 
   const handleDryRun = async () => {
     const candidate = buildCandidatePayload();
+    if (!candidate.name || !candidate.statement) {
+      setActiveStep('identity');
+      onBanner({
+        tone: 'warning',
+        text: 'Control Name and Statement are required before dry-run.',
+      });
+      return;
+    }
     if (candidate.rules.children.length === 0) {
+      setActiveStep('rules');
       onBanner({ tone: 'warning', text: 'Enable at least one rule before dry-run.' });
       return;
     }
@@ -1008,15 +1090,26 @@ export function ControlBuilderTab({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const candidate = buildCandidatePayload();
+    if (candidate.name.length < 2 || candidate.statement.length < 5) {
+      setActiveStep('identity');
+      onBanner({
+        tone: 'warning',
+        text: 'Provide both a Control Name (2+ chars) and Control Statement (5+ chars).',
+      });
+      return;
+    }
     if ((builderMode === 'jira' || builderMode === 'incident') && !builderProjectKey) {
+      setActiveStep('scope');
       onBanner({ tone: 'warning', text: 'Select a Jira project first.' });
       return;
     }
     if (builderMode === 'confluence' && !builderConfluenceSpaceKey) {
+      setActiveStep('scope');
       onBanner({ tone: 'warning', text: 'Select a Confluence space first.' });
       return;
     }
     if (candidate.rules.children.length === 0) {
+      setActiveStep('rules');
       onBanner({ tone: 'warning', text: 'Enable at least one rule before saving.' });
       return;
     }
@@ -1066,736 +1159,1275 @@ export function ControlBuilderTab({
     else setBuilderIncidentRules(updater);
   };
 
+  const enabledRulesCount = activeDraftList.filter((r) => r.enabled).length;
+  const stepVisible = (step: BuilderStepKey) => showAllSteps || activeStep === step;
+  const activeTemplate =
+    TEMPLATE_CARDS.find((t) => t.mode === builderMode) ?? TEMPLATE_CARDS[0]!;
+
+  const builderSteps: {
+    key: BuilderStepKey;
+    num: string;
+    label: string;
+    badge?: string;
+    icon: IconName;
+  }[] = [
+    {
+      key: 'identity',
+      num: '01',
+      label: 'Template & Identity',
+      badge: activeTemplate.code,
+      icon: 'shield',
+    },
+    {
+      key: 'scope',
+      num: '02',
+      label: 'Scope & Filters',
+      badge:
+        builderMode === 'confluence'
+          ? builderConfluenceSpaceKey || 'Pick'
+          : builderMode === 'access_review'
+            ? builderAccessReviewRecordType || 'ledger'
+            : builderProjectKey || 'Pick',
+      icon: 'compass',
+    },
+    {
+      key: 'rules',
+      num: '03',
+      label: 'Rules & Logic',
+      badge: `${enabledRulesCount} on`,
+      icon: 'listChecks',
+    },
+    {
+      key: 'monitor',
+      num: '04',
+      label: 'Drift & Preview',
+      badge: builderScheduledDriftEnabled ? 'Hourly' : 'Ready',
+      icon: 'clock',
+    },
+  ];
+
   return (
     <section className="ct-section">
-      <form className="ct-card" onSubmit={(e) => void handleSubmit(e)}>
-        <div className="ct-card-head">
-          <div>
-            <h2>
-              {editingControl
-                ? `Edit Control (v${editingControl.version} → v${editingControl.version + 1})`
-                : builderMode === 'jira'
-                  ? 'Create Live Jira Security Control (C1)'
-                  : builderMode === 'change'
-                    ? 'Create Cross-System Change Control (C2)'
-                    : builderMode === 'confluence'
-                      ? 'Create Live Confluence Policy Control (C3)'
-                      : builderMode === 'access_review'
-                        ? 'Create System Access Review Control (C5)'
-                        : 'Create Incident Follow-Through Control (C4)'}
-            </h2>
-            <p className="ct-muted ct-small">
-              {editingControl
-                ? 'Saving creates a new immutable control version; historical evaluations keep pointing to the version they ran.'
-                : builderMode === 'jira'
-                  ? 'Define scope against your real Jira projects, preview matched issues, dry-run your rule tree, and save.'
-                  : builderMode === 'change'
-                    ? 'Evaluate live Bitbucket Cloud or Evidence Ledger code changes against live Jira issue resolution with rules R09–R14.'
-                    : builderMode === 'confluence'
-                      ? 'Verify live Confluence policy pages for required owner:<name> labels (R02) and review freshness (R07 — supports 0 days for mutation testing).'
-                      : builderMode === 'access_review'
-                        ? 'Verify quarterly system access reviews imported via JSON or CSV in the Evidence Ledger (R07 90-day freshness + R01 reviewer required).'
-                        : 'Verify resolved Jira incidents have a linked postmortem or follow-up created within your SLA window (R08).'}
-            </p>
-          </div>
-          <div className="ct-btn-row">
-            {editingControl ? (
+      <style>{BUILDER_STYLES}</style>
+
+      {/* Live Orbiting Loader During Preview / Dry-Run / Save */}
+      {builderBusy && (
+        <LoadingPulseBanner
+          title={
+            builderBusy === 'preview'
+              ? 'Querying live Jira scope counts...'
+              : builderBusy === 'dryrun'
+                ? 'Running non-persisted dry-run against live evidence...'
+                : editingControl
+                  ? `Saving immutable control v${editingControl.version + 1}...`
+                  : 'Saving control and launching initial evaluation...'
+          }
+          subtitle="All checks run deterministically through the pure three-valued rule engine."
+        />
+      )}
+
+      {/* Template Selector Cards (Create Mode) or Edit Banner */}
+      {!editingControl ? (
+        <div className="ct-cb-tpl-grid" role="group" aria-label="Control templates">
+          {TEMPLATE_CARDS.map((tpl) => {
+            const selected = builderMode === tpl.mode;
+            return (
               <button
+                key={tpl.mode}
                 type="button"
-                className="ct-btn ct-btn-secondary"
-                onClick={onCancelEdit}
+                aria-pressed={selected}
+                className={`ct-cb-tpl-card ct-cb-tone-${tpl.tone} ${
+                  selected ? 'ct-cb-tpl-active' : ''
+                }`}
+                onClick={() => applyModeDefaults(tpl.mode)}
               >
-                Cancel Edit
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className={`ct-btn ${
-                    builderMode === 'jira' ? 'ct-btn-primary' : 'ct-btn-secondary'
-                  }`}
-                  onClick={() => applyModeDefaults('jira')}
-                >
-                  Live Jira (C1)
-                </button>
-                <button
-                  type="button"
-                  className={`ct-btn ${
-                    builderMode === 'change' ? 'ct-btn-primary' : 'ct-btn-secondary'
-                  }`}
-                  onClick={() => applyModeDefaults('change')}
-                >
-                  Changes (C2)
-                </button>
-                <button
-                  type="button"
-                  className={`ct-btn ${
-                    builderMode === 'confluence' ? 'ct-btn-primary' : 'ct-btn-secondary'
-                  }`}
-                  onClick={() => applyModeDefaults('confluence')}
-                >
-                  Policies (C3)
-                </button>
-                <button
-                  type="button"
-                  className={`ct-btn ${
-                    builderMode === 'incident' ? 'ct-btn-primary' : 'ct-btn-secondary'
-                  }`}
-                  onClick={() => applyModeDefaults('incident')}
-                >
-                  Incidents (C4)
-                </button>
-                <button
-                  type="button"
-                  className={`ct-btn ${
-                    builderMode === 'access_review' ? 'ct-btn-primary' : 'ct-btn-secondary'
-                  }`}
-                  onClick={() => applyModeDefaults('access_review')}
-                >
-                  Access Reviews (C5)
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-
-        <div className="ct-form-grid ct-mt-12">
-          <label className="ct-field">
-            <span>Control Name</span>
-            <input
-              type="text"
-              required
-              value={builderName}
-              onChange={(e) => setBuilderName(e.target.value)}
-            />
-          </label>
-
-          <label className="ct-field">
-            <span>Control Owner</span>
-            <input
-              type="text"
-              value={builderOwner}
-              onChange={(e) => setBuilderOwner(e.target.value)}
-              placeholder="Security Ops"
-            />
-          </label>
-
-          <label className="ct-field ct-field-full">
-            <span>Control Statement</span>
-            <textarea
-              rows={2}
-              required
-              value={builderStatement}
-              onChange={(e) => setBuilderStatement(e.target.value)}
-            />
-          </label>
-
-          {builderMode === 'access_review' ? (
-            <label className="ct-field">
-              <span>Ledger Record Type (C5)</span>
-              <input
-                type="text"
-                value={builderAccessReviewRecordType}
-                onChange={(e) => setBuilderAccessReviewRecordType(e.target.value)}
-                placeholder="access_review"
-              />
-            </label>
-          ) : builderMode !== 'confluence' ? (
-            <label className="ct-field">
-              <span>
-                {builderMode === 'jira' || builderMode === 'incident'
-                  ? 'Jira Project'
-                  : 'Linked Jira Project (for remediation & context)'}
-              </span>
-              <select
-                value={builderProjectKey}
-                onChange={(e) => {
-                  const nextProj = e.target.value;
-                  setBuilderProjectKey(nextProj);
-                  setBuilderIssueTypes([]);
-                  setScopePreview(null);
-                  if (nextProj) void loadProjectMetadata(nextProj);
-                }}
-              >
-                <option value="">Select a Jira project...</option>
-                {(metadata?.projects ?? workspace?.projects ?? []).map((p) => (
-                  <option key={p.key} value={p.key}>
-                    {p.key} — {p.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : (
-            <label className="ct-field">
-              <span>Confluence Space</span>
-              <select
-                value={builderConfluenceSpaceKey}
-                onChange={(e) => setBuilderConfluenceSpaceKey(e.target.value)}
-              >
-                <option value="">Select a Confluence space...</option>
-                {(workspace?.confluenceSpaces ?? []).map((sp) => (
-                  <option key={sp.id} value={sp.key}>
-                    {sp.key} — {sp.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-
-          <label className="ct-field">
-            <span>Severity</span>
-            <select
-              value={builderSeverity}
-              onChange={(e) => setBuilderSeverity(e.target.value as Severity)}
-            >
-              <option value="critical">Critical</option>
-              <option value="high">High</option>
-              <option value="medium">Medium</option>
-              <option value="low">Low</option>
-            </select>
-          </label>
-
-          {builderMode === 'jira' ? (
-            <>
-              <label className="ct-field">
-                <span>Population Filter — Priority (optional)</span>
-                <input
-                  type="text"
-                  value={builderPriorityFilter}
-                  onChange={(e) => setBuilderPriorityFilter(e.target.value)}
-                  placeholder="e.g. High or Critical (leave blank for all)"
-                />
-              </label>
-
-              <label className="ct-field">
-                <span>Max Records Cap</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={2000}
-                  value={builderMaxRecords}
-                  onChange={(e) => setBuilderMaxRecords(Number(e.target.value))}
-                />
-              </label>
-
-              <label className="ct-field ct-field-full">
-                <span>Additional JQL Filter (optional)</span>
-                <input
-                  type="text"
-                  value={builderExtraJql}
-                  onChange={(e) => setBuilderExtraJql(e.target.value)}
-                  placeholder='e.g. labels = "security" AND statusCategory != Done'
-                />
-              </label>
-
-              {metadata && metadata.issueTypes.length > 0 && (
-                <div className="ct-field ct-field-full">
-                  <span>Filter by Issue Types (leave all unchecked to include all types)</span>
-                  <div className="ct-chip-row">
-                    {metadata.issueTypes.map((it) => {
-                      const checked = builderIssueTypes.includes(it.name);
-                      return (
-                        <label key={it.id} className="ct-check-chip">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => {
-                              if (e.target.checked) {
-                                setBuilderIssueTypes((prev) => [...prev, it.name]);
-                              } else {
-                                setBuilderIssueTypes((prev) =>
-                                  prev.filter((name) => name !== it.name)
-                                );
-                              }
-                            }}
-                          />
-                          <span>{it.name}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
+                <div className="ct-cb-tpl-top">
+                  <span className={`ct-cb-tpl-ico ct-cb-ico-${tpl.tone}`}>
+                    <Icon name={tpl.icon} size={14} />
+                  </span>
+                  <span className="ct-pill ct-pill-neutral">{tpl.code}</span>
                 </div>
-              )}
-            </>
-          ) : builderMode === 'incident' ? (
-            <>
-              <label className="ct-field">
-                <span>Required Follow-Up Link Type (R08)</span>
-                <input
-                  type="text"
-                  value={builderIncidentLinkType}
-                  onChange={(e) => setBuilderIncidentLinkType(e.target.value)}
-                  placeholder="Relates"
-                />
-              </label>
-
-              <label className="ct-field">
-                <span>Max Days After Resolution (R08)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={365}
-                  value={builderIncidentMaxDays}
-                  onChange={(e) => setBuilderIncidentMaxDays(Number(e.target.value))}
-                />
-              </label>
-
-              <label className="ct-field ct-field-full">
-                <span>Incident JQL Filter (optional)</span>
-                <input
-                  type="text"
-                  value={builderExtraJql}
-                  onChange={(e) => setBuilderExtraJql(e.target.value)}
-                  placeholder='e.g. labels = "sec-incident" (leave blank for all issues in project)'
-                />
-              </label>
-            </>
-          ) : builderMode === 'change' ? (
-            <>
-              <label className="ct-field">
-                <span>Target Repositories (comma-separated, optional)</span>
-                <input
-                  type="text"
-                  value={builderRepos}
-                  onChange={(e) => setBuilderRepos(e.target.value)}
-                  placeholder="e.g. identity-service, billing-api"
-                />
-              </label>
-
-              <label className="ct-field">
-                <span>Sensitive Path Prefixes (comma-separated)</span>
-                <input
-                  type="text"
-                  value={builderPathPatterns}
-                  onChange={(e) => setBuilderPathPatterns(e.target.value)}
-                  placeholder="e.g. auth/, identity/"
-                />
-              </label>
-
-              <label className="ct-field">
-                <span>Required Reviewer Group (R10 / R11)</span>
-                <input
-                  type="text"
-                  value={builderReviewerGroup}
-                  onChange={(e) => setBuilderReviewerGroup(e.target.value)}
-                  placeholder="e.g. security-reviewers (leave blank for any)"
-                />
-              </label>
-
-              <label className="ct-field">
-                <span>Required Linked Jira Label (R09, optional)</span>
-                <input
-                  type="text"
-                  value={builderRequiredJiraLabel}
-                  onChange={(e) => setBuilderRequiredJiraLabel(e.target.value)}
-                  placeholder="e.g. security-review (leave blank for any Jira issue)"
-                />
-              </label>
-            </>
-          ) : builderMode === 'access_review' ? (
-            <>
-              <label className="ct-field">
-                <span>Max Access Review Age (Days — R07 Freshness)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={365}
-                  value={builderAccessReviewMaxAgeDays}
-                  onChange={(e) => setBuilderAccessReviewMaxAgeDays(Number(e.target.value))}
-                />
-              </label>
-
-              <label className="ct-field">
-                <span>Max Records Cap</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={2000}
-                  value={builderMaxRecords}
-                  onChange={(e) => setBuilderMaxRecords(Number(e.target.value))}
-                />
-              </label>
-            </>
-          ) : (
-            <>
-              <label className="ct-field">
-                <span>Policy Page Labels Filter (comma-separated, optional)</span>
-                <input
-                  type="text"
-                  value={builderConfluenceLabels}
-                  onChange={(e) => setBuilderConfluenceLabels(e.target.value)}
-                  placeholder="e.g. security-policy (leave blank for all pages in space)"
-                />
-              </label>
-
-              <label className="ct-field">
-                <span>Max Policy Review Age (Days — R07 Freshness, 0 allowed)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={3650}
-                  value={builderPolicyMaxAgeDays}
-                  onChange={(e) => setBuilderPolicyMaxAgeDays(Number(e.target.value))}
-                />
-              </label>
-            </>
-          )}
-
-          <label className="ct-field">
-            <span>Rule Combination Logic</span>
-            <select
-              value={builderGroupOp}
-              onChange={(e) =>
-                setBuilderGroupOp(e.target.value as 'all' | 'any' | 'at_least')
-              }
-            >
-              <option value="all">ALL enabled rules must pass</option>
-              <option value="any">ANY enabled rule may pass</option>
-              <option value="at_least">AT LEAST N enabled rules must pass</option>
-            </select>
-          </label>
-
-          {builderGroupOp === 'at_least' ? (
-            <label className="ct-field">
-              <span>Minimum Passing Rules (N)</span>
-              <input
-                type="number"
-                min={1}
-                max={activeDraftList.length}
-                value={builderGroupMin}
-                onChange={(e) => setBuilderGroupMin(Number(e.target.value))}
-              />
-            </label>
-          ) : (
-            <label className="ct-field">
-              <span>Evidence Freshness Window (Days)</span>
-              <input
-                type="number"
-                min={0}
-                max={365}
-                value={builderWindowDays}
-                onChange={(e) => setBuilderWindowDays(Number(e.target.value))}
-              />
-            </label>
-          )}
+                <div className="ct-cb-tpl-title">{tpl.title}</div>
+                <div className="ct-cb-tpl-meta">
+                  <span>{tpl.source}</span>
+                  <code>{tpl.rulesTag}</code>
+                </div>
+              </button>
+            );
+          })}
         </div>
+      ) : (
+        <div className="ct-banner ct-banner-info">
+          <div className="ct-banner-left">
+            <Icon name="sliders" size={15} />
+            <span>
+              <strong>
+                Editing Control (v{editingControl.version} → v{editingControl.version + 1}):
+              </strong>{' '}
+              Saving creates a new immutable version; historical evaluations keep pointing to the
+              version they ran.
+            </span>
+          </div>
+          <button
+            type="button"
+            className="ct-btn ct-btn-secondary ct-btn-xs"
+            onClick={onCancelEdit}
+          >
+            Cancel Edit
+          </button>
+        </div>
+      )}
 
-        {/* P1 Applicability `when` Predicate & Nested Rule Group Controls (WP17) */}
-        <div className="ct-subbox ct-mt-12">
-          <span className="ct-kpi-label">
-            Advanced Rule Logic (Optional — Applicability &amp; Nested Groups)
-          </span>
-          <div className="ct-form-grid ct-mt-8">
-            <label className="ct-field">
-              <span>Rule `when` Field (non-matching records become N/A)</span>
-              <select
-                value={builderWhenField}
-                onChange={(e) => setBuilderWhenField(e.target.value)}
-              >
-                <option value="">None (apply to full population)</option>
-                <option value="priority">priority</option>
-                <option value="statusCategory">statusCategory</option>
-                <option value="labels">labels</option>
-                <option value="issueType">issueType</option>
-                <option value="repository">repository</option>
-              </select>
-            </label>
-
-            {builderWhenField && (
-              <>
-                <label className="ct-field">
-                  <span>Operator</span>
-                  <select
-                    value={builderWhenOp}
-                    onChange={(e) =>
-                      setBuilderWhenOp(
-                        e.target.value as 'eq' | 'ne' | 'contains' | 'exists'
-                      )
-                    }
-                  >
-                    <option value="eq">equals (eq)</option>
-                    <option value="ne">not equals (ne)</option>
-                    <option value="contains">contains</option>
-                    <option value="exists">exists</option>
-                  </select>
-                </label>
-                {builderWhenOp !== 'exists' && (
-                  <label className="ct-field">
-                    <span>Match Value</span>
-                    <input
-                      type="text"
-                      value={builderWhenValue}
-                      onChange={(e) => setBuilderWhenValue(e.target.value)}
-                      placeholder="e.g. Critical, done, or security"
-                    />
-                  </label>
-                )}
-              </>
-            )}
+      {/* 2-Column Builder Studio: Sticky Step Sidebar + Active Step Card */}
+      <form className="ct-cb-layout" onSubmit={(e) => void handleSubmit(e)}>
+        <aside className="ct-cb-sidebar" aria-label="Control builder steps">
+          <div className="ct-cb-side-kicker">Builder Steps</div>
+          <div className="ct-cb-side-list">
+            {builderSteps.map((st) => {
+              const isSelected = !showAllSteps && activeStep === st.key;
+              return (
+                <button
+                  key={st.key}
+                  type="button"
+                  className={`ct-cb-side-btn ${isSelected ? 'ct-cb-side-active' : ''}`}
+                  onClick={() => {
+                    setShowAllSteps(false);
+                    setActiveStep(st.key);
+                  }}
+                >
+                  <span className="ct-cb-side-left">
+                    <span className="ct-cb-step-num">{st.num}</span>
+                    <span>{st.label}</span>
+                  </span>
+                  {st.badge && <span className="ct-cb-side-badge">{st.badge}</span>}
+                </button>
+              );
+            })}
           </div>
 
-          <label className="ct-check-inline ct-mt-8">
-            <input
-              type="checkbox"
-              checked={builderNestedEnabled}
-              onChange={(e) => setBuilderNestedEnabled(e.target.checked)}
-            />
-            <span>
-              Enable nested rule sub-group (combine main rules with an inner ALL / ANY /
-              AT_LEAST group)
-            </span>
-          </label>
+          <div className="ct-cb-side-divider" />
 
-          {builderNestedEnabled && (
-            <div className="ct-form-grid ct-mt-8">
-              <label className="ct-field">
-                <span>Nested Sub-Group Operator</span>
-                <select
-                  value={builderNestedOp}
-                  onChange={(e) =>
-                    setBuilderNestedOp(e.target.value as 'all' | 'any' | 'at_least')
-                  }
-                >
-                  <option value="any">ANY rule in sub-group passes</option>
-                  <option value="all">ALL rules in sub-group pass</option>
-                  <option value="at_least">AT LEAST N rules in sub-group pass</option>
-                </select>
-              </label>
-              {builderNestedOp === 'at_least' && (
+          <button
+            type="button"
+            className={`ct-cb-mode-toggle ${showAllSteps ? 'ct-cb-mode-all' : ''}`}
+            onClick={() => setShowAllSteps((prev) => !prev)}
+          >
+            <Icon name="layers" size={13} />
+            <span>{showAllSteps ? 'Step-by-Step View' : 'Show All Steps'}</span>
+          </button>
+
+          <div className="ct-cb-summary-box">
+            <div className="ct-kpi-label">Live Draft Summary</div>
+            <div className="ct-small ct-mt-4">
+              <strong>{activeTemplate.code}:</strong> {activeTemplate.title}
+            </div>
+            <div className="ct-small ct-muted ct-mt-4">
+              Logic: <strong>{builderGroupOp.toUpperCase()}</strong>
+              {builderNestedEnabled ? ` + nested ${builderNestedOp.toUpperCase()}` : ''} ·{' '}
+              <strong>{enabledRulesCount}</strong> rule{enabledRulesCount === 1 ? '' : 's'}
+            </div>
+            {builderWhenField && (
+              <div className="ct-small ct-muted ct-mt-4">
+                When: <code>{builderWhenField}</code> {builderWhenOp} {builderWhenValue}
+              </div>
+            )}
+          </div>
+        </aside>
+
+        <div className="ct-cb-main">
+          {/* STEP 01: IDENTITY */}
+          {stepVisible('identity') && (
+            <div className="ct-card">
+              <div className="ct-card-head">
+                <div>
+                  <h3>01. Control Statement &amp; Ownership</h3>
+                  <p className="ct-small ct-muted">
+                    Define the plain-language security requirement, control owner, and severity
+                    band.
+                  </p>
+                </div>
+                <span className={`ct-pill ct-sev-${builderSeverity}`}>
+                  Severity: {builderSeverity}
+                </span>
+              </div>
+
+              <div className="ct-form-grid">
                 <label className="ct-field">
-                  <span>Sub-Group Minimum (N)</span>
+                  <span>Control Name</span>
                   <input
-                    type="number"
-                    min={1}
-                    max={10}
-                    value={builderNestedMin}
-                    onChange={(e) => setBuilderNestedMin(Number(e.target.value))}
+                    type="text"
+                    required
+                    value={builderName}
+                    onChange={(e) => setBuilderName(e.target.value)}
                   />
                 </label>
+
+                <label className="ct-field">
+                  <span>Control Owner</span>
+                  <input
+                    type="text"
+                    value={builderOwner}
+                    onChange={(e) => setBuilderOwner(e.target.value)}
+                    placeholder="Security Ops"
+                  />
+                </label>
+
+                <label className="ct-field ct-field-full">
+                  <span>Control Statement</span>
+                  <textarea
+                    rows={2}
+                    required
+                    value={builderStatement}
+                    onChange={(e) => setBuilderStatement(e.target.value)}
+                  />
+                </label>
+
+                <label className="ct-field">
+                  <span>Severity</span>
+                  <select
+                    value={builderSeverity}
+                    onChange={(e) => setBuilderSeverity(e.target.value as Severity)}
+                  >
+                    <option value="critical">Critical</option>
+                    <option value="high">High</option>
+                    <option value="medium">Medium</option>
+                    <option value="low">Low</option>
+                  </select>
+                </label>
+
+                <label className="ct-field">
+                  <span>Evidence Freshness Window (Days)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={365}
+                    value={builderWindowDays}
+                    onChange={(e) => setBuilderWindowDays(Number(e.target.value))}
+                  />
+                </label>
+              </div>
+
+              {!showAllSteps && (
+                <div className="ct-cb-step-footer">
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-primary ct-btn-xs"
+                    onClick={() => setActiveStep('scope')}
+                  >
+                    <span>Next: Scope &amp; Filters</span>
+                    <Icon name="arrowRight" size={12} />
+                  </button>
+                </div>
               )}
             </div>
           )}
-        </div>
 
-        {/* Declarative Rule Picker */}
-        <div className="ct-mt-12">
-          <span className="ct-kpi-label">
-            {builderMode === 'jira'
-              ? 'Declarative Jira Rules (R01–R06)'
-              : builderMode === 'change'
-                ? 'Declarative Cross-System Change Rules (R09–R14)'
-                : builderMode === 'confluence'
-                  ? 'Declarative Confluence Policy Rules (R02 & R07)'
-                  : builderMode === 'access_review'
-                    ? 'Declarative System Access Review Rules (R07 & R01)'
-                    : 'Declarative Incident Follow-Through Rules (R08, R02 & R06)'}
-          </span>
-          <div className="ct-rule-list ct-mt-8">
-            {activeDraftList.map((rule, idx) => (
-              <div
-                key={rule.id}
-                className="ct-rule-row"
-                style={{ justifyContent: 'space-between' }}
-              >
-                <label
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 10,
-                    flex: 1,
-                    cursor: 'pointer',
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={rule.enabled}
-                    onChange={(e) => {
-                      const checked = e.target.checked;
-                      updateActiveDraftList((prev) =>
-                        prev.map((item, i) =>
-                          i === idx ? { ...item, enabled: checked } : item
-                        )
-                      );
-                    }}
-                  />
-                  <div className="ct-rule-info">
-                    <strong>{rule.label}</strong>
-                    <span className="ct-small ct-muted">
-                      ({rule.type} · {rule.severity})
+          {/* STEP 02: SCOPE & FILTERS */}
+          {stepVisible('scope') && (
+            <div className="ct-card">
+              <div className="ct-card-head">
+                <div>
+                  <h3>02. Scope Boundaries &amp; Population Filters</h3>
+                  <p className="ct-small ct-muted">
+                    Pin exact projects, spaces, repositories, or path patterns. Preview matched
+                    Jira records before saving.
+                  </p>
+                </div>
+                {loadingMeta && (
+                  <span className="ct-pill ct-pill-neutral">
+                    <Spinner size="xs" />
+                    <span>Discovering Jira metadata...</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="ct-form-grid">
+                {builderMode === 'access_review' ? (
+                  <label className="ct-field">
+                    <span>Ledger Record Type (C5)</span>
+                    <input
+                      type="text"
+                      value={builderAccessReviewRecordType}
+                      onChange={(e) => setBuilderAccessReviewRecordType(e.target.value)}
+                      placeholder="access_review"
+                    />
+                  </label>
+                ) : builderMode !== 'confluence' ? (
+                  <label className="ct-field">
+                    <span>
+                      {builderMode === 'jira' || builderMode === 'incident'
+                        ? 'Jira Project'
+                        : 'Linked Jira Project (for remediation & context)'}
                     </span>
-                  </div>
+                    <select
+                      value={builderProjectKey}
+                      onChange={(e) => {
+                        const nextProj = e.target.value;
+                        setBuilderProjectKey(nextProj);
+                        setBuilderIssueTypes([]);
+                        setScopePreview(null);
+                        if (nextProj) void loadProjectMetadata(nextProj);
+                      }}
+                    >
+                      <option value="">Select a Jira project...</option>
+                      {(metadata?.projects ?? workspace?.projects ?? []).map((p) => (
+                        <option key={p.key} value={p.key}>
+                          {p.key} — {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : (
+                  <label className="ct-field">
+                    <span>Confluence Space</span>
+                    <select
+                      value={builderConfluenceSpaceKey}
+                      onChange={(e) => setBuilderConfluenceSpaceKey(e.target.value)}
+                    >
+                      <option value="">Select a Confluence space...</option>
+                      {(workspace?.confluenceSpaces ?? []).map((sp) => (
+                        <option key={sp.id} value={sp.key}>
+                          {sp.key} — {sp.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {builderMode === 'jira' ? (
+                  <>
+                    <label className="ct-field">
+                      <span>Population Filter — Priority (optional)</span>
+                      <input
+                        type="text"
+                        value={builderPriorityFilter}
+                        onChange={(e) => setBuilderPriorityFilter(e.target.value)}
+                        placeholder="e.g. High or Critical (leave blank for all)"
+                      />
+                    </label>
+
+                    <label className="ct-field">
+                      <span>Max Records Cap</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={2000}
+                        value={builderMaxRecords}
+                        onChange={(e) => setBuilderMaxRecords(Number(e.target.value))}
+                      />
+                    </label>
+
+                    <label className="ct-field ct-field-full">
+                      <span>Additional JQL Filter (optional)</span>
+                      <input
+                        type="text"
+                        value={builderExtraJql}
+                        onChange={(e) => setBuilderExtraJql(e.target.value)}
+                        placeholder='e.g. labels = "security" AND statusCategory != Done'
+                      />
+                    </label>
+
+                    {metadata && metadata.issueTypes.length > 0 && (
+                      <div className="ct-field ct-field-full">
+                        <span>
+                          Filter by Issue Types (leave all unchecked to include all types)
+                        </span>
+                        <div className="ct-chip-row">
+                          {metadata.issueTypes.map((it) => {
+                            const checked = builderIssueTypes.includes(it.name);
+                            return (
+                              <label key={it.id} className="ct-check-chip">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    if (e.target.checked) {
+                                      setBuilderIssueTypes((prev) => [...prev, it.name]);
+                                    } else {
+                                      setBuilderIssueTypes((prev) =>
+                                        prev.filter((name) => name !== it.name)
+                                      );
+                                    }
+                                  }}
+                                />
+                                <span>{it.name}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                ) : builderMode === 'incident' ? (
+                  <>
+                    <label className="ct-field">
+                      <span>Required Follow-Up Link Type (R08)</span>
+                      <input
+                        type="text"
+                        value={builderIncidentLinkType}
+                        onChange={(e) => setBuilderIncidentLinkType(e.target.value)}
+                        placeholder="Relates"
+                      />
+                    </label>
+
+                    <label className="ct-field">
+                      <span>Max Days After Resolution (R08)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={365}
+                        value={builderIncidentMaxDays}
+                        onChange={(e) => setBuilderIncidentMaxDays(Number(e.target.value))}
+                      />
+                    </label>
+
+                    <label className="ct-field ct-field-full">
+                      <span>Incident JQL Filter (optional)</span>
+                      <input
+                        type="text"
+                        value={builderExtraJql}
+                        onChange={(e) => setBuilderExtraJql(e.target.value)}
+                        placeholder='e.g. labels = "sec-incident" (leave blank for all issues in project)'
+                      />
+                    </label>
+                  </>
+                ) : builderMode === 'change' ? (
+                  <>
+                    <label className="ct-field">
+                      <span>Target Repositories (comma-separated, optional)</span>
+                      <input
+                        type="text"
+                        value={builderRepos}
+                        onChange={(e) => setBuilderRepos(e.target.value)}
+                        placeholder="e.g. identity-service, billing-api"
+                      />
+                    </label>
+
+                    <label className="ct-field">
+                      <span>Sensitive Path Prefixes (comma-separated)</span>
+                      <input
+                        type="text"
+                        value={builderPathPatterns}
+                        onChange={(e) => setBuilderPathPatterns(e.target.value)}
+                        placeholder="e.g. auth/, identity/"
+                      />
+                    </label>
+
+                    <label className="ct-field">
+                      <span>Required Reviewer Group (R10 / R11)</span>
+                      <input
+                        type="text"
+                        value={builderReviewerGroup}
+                        onChange={(e) => setBuilderReviewerGroup(e.target.value)}
+                        placeholder="e.g. security-reviewers (leave blank for any)"
+                      />
+                    </label>
+
+                    <label className="ct-field">
+                      <span>Required Linked Jira Label (R09, optional)</span>
+                      <input
+                        type="text"
+                        value={builderRequiredJiraLabel}
+                        onChange={(e) => setBuilderRequiredJiraLabel(e.target.value)}
+                        placeholder="e.g. security-review (leave blank for any Jira issue)"
+                      />
+                    </label>
+                  </>
+                ) : builderMode === 'access_review' ? (
+                  <>
+                    <label className="ct-field">
+                      <span>Max Access Review Age (Days — R07 Freshness)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={365}
+                        value={builderAccessReviewMaxAgeDays}
+                        onChange={(e) =>
+                          setBuilderAccessReviewMaxAgeDays(Number(e.target.value))
+                        }
+                      />
+                    </label>
+
+                    <label className="ct-field">
+                      <span>Max Records Cap</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={2000}
+                        value={builderMaxRecords}
+                        onChange={(e) => setBuilderMaxRecords(Number(e.target.value))}
+                      />
+                    </label>
+                  </>
+                ) : (
+                  <>
+                    <label className="ct-field">
+                      <span>Policy Page Labels Filter (comma-separated, optional)</span>
+                      <input
+                        type="text"
+                        value={builderConfluenceLabels}
+                        onChange={(e) => setBuilderConfluenceLabels(e.target.value)}
+                        placeholder="e.g. security-policy (leave blank for all pages in space)"
+                      />
+                    </label>
+
+                    <label className="ct-field">
+                      <span>Max Policy Review Age (Days — R07 Freshness, 0 allowed)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={3650}
+                        value={builderPolicyMaxAgeDays}
+                        onChange={(e) => setBuilderPolicyMaxAgeDays(Number(e.target.value))}
+                      />
+                    </label>
+                  </>
+                )}
+              </div>
+
+              <label className="ct-check-inline ct-mt-12">
+                <input
+                  type="checkbox"
+                  checked={builderAllowEmpty}
+                  onChange={(e) => setBuilderAllowEmpty(e.target.checked)}
+                />
+                <span>
+                  Allow empty population (if unchecked, 0 matching records yields Insufficient
+                  Evidence)
+                </span>
+              </label>
+
+              {!showAllSteps && (
+                <div className="ct-cb-step-footer">
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-secondary ct-btn-xs"
+                    onClick={() => setActiveStep('identity')}
+                  >
+                    <Icon name="chevronLeft" size={12} />
+                    <span>Back</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-primary ct-btn-xs"
+                    onClick={() => setActiveStep('rules')}
+                  >
+                    <span>Next: Rules &amp; Logic</span>
+                    <Icon name="arrowRight" size={12} />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* STEP 03: RULES & LOGIC */}
+          {stepVisible('rules') && (
+            <div className="ct-card">
+              <div className="ct-card-head">
+                <div>
+                  <h3>03. Declarative Rules, `when` Predicates &amp; Nested Groups</h3>
+                  <p className="ct-small ct-muted">
+                    Choose rules and combination logic (ALL / ANY / AT_LEAST). Missing evidence
+                    always produces Unknown, never Pass.
+                  </p>
+                </div>
+                <span className="ct-pill ct-pill-pass">{enabledRulesCount} enabled</span>
+              </div>
+
+              <div className="ct-form-grid">
+                <label className="ct-field">
+                  <span>Root Group Combination Logic</span>
+                  <select
+                    value={builderGroupOp}
+                    onChange={(e) =>
+                      setBuilderGroupOp(e.target.value as 'all' | 'any' | 'at_least')
+                    }
+                  >
+                    <option value="all">ALL enabled rules must pass</option>
+                    <option value="any">ANY enabled rule may pass</option>
+                    <option value="at_least">AT LEAST N enabled rules must pass</option>
+                  </select>
                 </label>
 
-                {builderNestedEnabled && rule.enabled && (
-                  <label className="ct-check-chip">
+                {builderGroupOp === 'at_least' && (
+                  <label className="ct-field">
+                    <span>Minimum Passing Rules (N)</span>
                     <input
-                      type="checkbox"
-                      checked={Boolean(rule.inNestedGroup)}
-                      onChange={(e) => {
-                        const inSub = e.target.checked;
-                        updateActiveDraftList((prev) =>
-                          prev.map((item, i) =>
-                            i === idx ? { ...item, inNestedGroup: inSub } : item
-                          )
-                        );
-                      }}
+                      type="number"
+                      min={1}
+                      max={activeDraftList.length}
+                      value={builderGroupMin}
+                      onChange={(e) => setBuilderGroupMin(Number(e.target.value))}
                     />
-                    <span>In Nested Sub-Group</span>
                   </label>
                 )}
               </div>
-            ))}
-          </div>
-        </div>
 
-        <label className="ct-check-inline ct-mt-12">
-          <input
-            type="checkbox"
-            checked={builderAllowEmpty}
-            onChange={(e) => setBuilderAllowEmpty(e.target.checked)}
-          />
-          <span>
-            Allow empty population (if unchecked, 0 matching records yields Insufficient
-            Evidence)
-          </span>
-        </label>
+              {/* Declarative Rule Picker */}
+              <div className="ct-mt-12">
+                <span className="ct-kpi-label">
+                  {builderMode === 'jira'
+                    ? 'Declarative Jira Rules (R01–R06)'
+                    : builderMode === 'change'
+                      ? 'Declarative Cross-System Change Rules (R09–R14)'
+                      : builderMode === 'confluence'
+                        ? 'Declarative Confluence Policy Rules (R02 & R07)'
+                        : builderMode === 'access_review'
+                          ? 'Declarative System Access Review Rules (R07 & R01)'
+                          : 'Declarative Incident Follow-Through Rules (R08, R02 & R06)'}
+                </span>
+                <div className="ct-rule-list ct-mt-8">
+                  {activeDraftList.map((rule, idx) => (
+                    <div
+                      key={rule.id}
+                      className={`ct-rule-row ${rule.enabled ? 'ct-cb-rule-on' : ''}`}
+                      style={{ justifyContent: 'space-between' }}
+                    >
+                      <label
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 10,
+                          flex: 1,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={rule.enabled}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            updateActiveDraftList((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, enabled: checked } : item
+                              )
+                            );
+                          }}
+                        />
+                        <div className="ct-rule-info">
+                          <strong>{rule.label}</strong>
+                          <span className={`ct-pill ct-sev-${rule.severity}`}>
+                            {rule.severity}
+                          </span>
+                          <code className="ct-cb-code">{rule.type}</code>
+                        </div>
+                      </label>
 
-        {/* Opt-In Scheduled Drift Monitoring (WP15A / F21) */}
-        <div className="ct-subbox ct-mt-12">
-          <span className="ct-kpi-label">
-            Continuous Monitoring — Scheduled Drift Detection (F21)
-          </span>
-          <label className="ct-check-inline ct-mt-8">
-            <input
-              type="checkbox"
-              checked={builderScheduledDriftEnabled}
-              onChange={(e) => setBuilderScheduledDriftEnabled(e.target.checked)}
-            />
-            <span>
-              Enable hourly scheduled drift checks (records a <code>drift_detected</code> audit
-              event if state worsens or new High/Critical findings appear; never auto-remediates)
-            </span>
-          </label>
-          {builderScheduledDriftEnabled && (
-            <div className="ct-form-grid ct-mt-8">
-              <label className="ct-field">
-                <span>Optional Jira Tracking Issue Key (e.g. SEC-1)</span>
+                      {builderNestedEnabled && rule.enabled && (
+                        <label className="ct-check-chip">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(rule.inNestedGroup)}
+                            onChange={(e) => {
+                              const inSub = e.target.checked;
+                              updateActiveDraftList((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx ? { ...item, inNestedGroup: inSub } : item
+                                )
+                              );
+                            }}
+                          />
+                          <span>In Nested Sub-Group</span>
+                        </label>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Advanced `when` & Nested Group Controls (WP17) */}
+              <div className="ct-subbox ct-mt-12">
+                <span className="ct-kpi-label">
+                  Advanced Rule Logic (Optional — Applicability &amp; Nested Sub-Groups)
+                </span>
+                <div className="ct-form-grid ct-mt-8">
+                  <label className="ct-field">
+                    <span>Rule `when` Field (non-matching records become N/A)</span>
+                    <select
+                      value={builderWhenField}
+                      onChange={(e) => setBuilderWhenField(e.target.value)}
+                    >
+                      <option value="">None (apply to full population)</option>
+                      <option value="priority">priority</option>
+                      <option value="statusCategory">statusCategory</option>
+                      <option value="labels">labels</option>
+                      <option value="issueType">issueType</option>
+                      <option value="repository">repository</option>
+                    </select>
+                  </label>
+
+                  {builderWhenField && (
+                    <>
+                      <label className="ct-field">
+                        <span>Operator</span>
+                        <select
+                          value={builderWhenOp}
+                          onChange={(e) =>
+                            setBuilderWhenOp(
+                              e.target.value as 'eq' | 'ne' | 'contains' | 'exists'
+                            )
+                          }
+                        >
+                          <option value="eq">equals (eq)</option>
+                          <option value="ne">not equals (ne)</option>
+                          <option value="contains">contains</option>
+                          <option value="exists">exists</option>
+                        </select>
+                      </label>
+                      {builderWhenOp !== 'exists' && (
+                        <label className="ct-field">
+                          <span>Match Value</span>
+                          <input
+                            type="text"
+                            value={builderWhenValue}
+                            onChange={(e) => setBuilderWhenValue(e.target.value)}
+                            placeholder="e.g. Critical, done, or security"
+                          />
+                        </label>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                <label className="ct-check-inline ct-mt-8">
+                  <input
+                    type="checkbox"
+                    checked={builderNestedEnabled}
+                    onChange={(e) => setBuilderNestedEnabled(e.target.checked)}
+                  />
+                  <span>
+                    Enable nested rule sub-group (combine main rules with an inner ALL / ANY /
+                    AT_LEAST group)
+                  </span>
+                </label>
+
+                {builderNestedEnabled && (
+                  <div className="ct-form-grid ct-mt-8">
+                    <label className="ct-field">
+                      <span>Nested Sub-Group Operator</span>
+                      <select
+                        value={builderNestedOp}
+                        onChange={(e) =>
+                          setBuilderNestedOp(
+                            e.target.value as 'all' | 'any' | 'at_least'
+                          )
+                        }
+                      >
+                        <option value="any">ANY rule in sub-group passes</option>
+                        <option value="all">ALL rules in sub-group pass</option>
+                        <option value="at_least">AT LEAST N rules in sub-group pass</option>
+                      </select>
+                    </label>
+                    {builderNestedOp === 'at_least' && (
+                      <label className="ct-field">
+                        <span>Sub-Group Minimum (N)</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={10}
+                          value={builderNestedMin}
+                          onChange={(e) => setBuilderNestedMin(Number(e.target.value))}
+                        />
+                      </label>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {!showAllSteps && (
+                <div className="ct-cb-step-footer">
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-secondary ct-btn-xs"
+                    onClick={() => setActiveStep('scope')}
+                  >
+                    <Icon name="chevronLeft" size={12} />
+                    <span>Back</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-primary ct-btn-xs"
+                    onClick={() => setActiveStep('monitor')}
+                  >
+                    <span>Next: Drift &amp; Preview</span>
+                    <Icon name="arrowRight" size={12} />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* STEP 04: SCHEDULED DRIFT MONITORING */}
+          {stepVisible('monitor') && (
+            <div className="ct-card">
+              <div className="ct-card-head">
+                <div>
+                  <h3>04. Continuous Monitoring &amp; Scheduled Drift (F21)</h3>
+                  <p className="ct-small ct-muted">
+                    Opt in to hourly background drift scans. ControlTrace logs a{' '}
+                    <code>drift_detected</code> audit event when assurance worsens and never
+                    auto-remediates.
+                  </p>
+                </div>
+                <span
+                  className={`ct-pill ${
+                    builderScheduledDriftEnabled ? 'ct-pill-pass' : 'ct-pill-neutral'
+                  }`}
+                >
+                  {builderScheduledDriftEnabled ? 'Hourly Monitor On' : 'Manual Recheck Only'}
+                </span>
+              </div>
+
+              <label className="ct-check-inline">
                 <input
-                  type="text"
-                  value={builderDriftTrackingIssueKey}
-                  onChange={(e) => setBuilderDriftTrackingIssueKey(e.target.value)}
-                  placeholder="Optional Jira issue key for drift tracking"
+                  type="checkbox"
+                  checked={builderScheduledDriftEnabled}
+                  onChange={(e) => setBuilderScheduledDriftEnabled(e.target.checked)}
                 />
+                <span>
+                  Enable hourly scheduled drift checks (records <code>drift_detected</code> on
+                  worsening state or newly introduced High/Critical findings)
+                </span>
               </label>
+
+              {builderScheduledDriftEnabled && (
+                <div className="ct-form-grid ct-mt-12">
+                  <label className="ct-field">
+                    <span>Optional Jira Tracking Issue Key (e.g. SEC-1)</span>
+                    <input
+                      type="text"
+                      value={builderDriftTrackingIssueKey}
+                      onChange={(e) => setBuilderDriftTrackingIssueKey(e.target.value)}
+                      placeholder="Optional Jira issue key for drift notifications"
+                    />
+                  </label>
+                </div>
+              )}
+
+              {!showAllSteps && (
+                <div className="ct-cb-step-footer">
+                  <button
+                    type="button"
+                    className="ct-btn ct-btn-secondary ct-btn-xs"
+                    onClick={() => setActiveStep('rules')}
+                  >
+                    <Icon name="chevronLeft" size={12} />
+                    <span>Back to Rules</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Always-Accessible Action Bar (Preview, Dry-Run, Save) */}
+          <div className="ct-card ct-cb-action-bar">
+            <div className="ct-btn-row">
+              {(builderMode === 'jira' || builderMode === 'incident') && (
+                <button
+                  type="button"
+                  className="ct-btn ct-btn-secondary"
+                  disabled={builderBusy !== null}
+                  onClick={() => void handlePreviewScope()}
+                >
+                  {builderBusy === 'preview' ? (
+                    <Spinner size="xs" />
+                  ) : (
+                    <Icon name="eye" size={14} />
+                  )}
+                  <span>
+                    {builderBusy === 'preview' ? 'Previewing...' : '1. Preview Live Scope'}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="ct-btn ct-btn-ghost-accent"
+                disabled={builderBusy !== null}
+                onClick={() => void handleDryRun()}
+              >
+                {builderBusy === 'dryrun' ? (
+                  <Spinner size="xs" />
+                ) : (
+                  <Icon name="zap" size={14} />
+                )}
+                <span>
+                  {builderBusy === 'dryrun'
+                    ? 'Running Dry-Run...'
+                    : builderMode === 'jira' || builderMode === 'incident'
+                      ? '2. Dry-Run Preview'
+                      : builderMode === 'change'
+                        ? '1. Dry-Run Against Ledger + Live Jira'
+                        : builderMode === 'access_review'
+                          ? '1. Dry-Run Against Access Review Ledger'
+                          : '1. Dry-Run Against Live Confluence'}
+                </span>
+              </button>
+              <button
+                type="submit"
+                className="ct-btn ct-btn-primary"
+                disabled={builderBusy !== null}
+              >
+                {builderBusy === 'save' ? (
+                  <Spinner size="xs" light />
+                ) : (
+                  <Icon name="play" size={13} />
+                )}
+                <span>
+                  {builderBusy === 'save'
+                    ? 'Saving...'
+                    : editingControl
+                      ? `Save Changes (v${editingControl.version + 1}) & Recheck`
+                      : builderMode === 'jira' || builderMode === 'incident'
+                        ? '3. Save & Evaluate Control'
+                        : builderMode === 'change'
+                          ? '2. Save & Evaluate Cross-System Control'
+                          : builderMode === 'access_review'
+                            ? '2. Save & Evaluate Access Review Control'
+                            : '2. Save & Evaluate Policy Control'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* Scope Preview Result */}
+          {scopePreview && (
+            <div className="ct-card ct-plan-box">
+              <div className="ct-card-head">
+                <div>
+                  <h3>Live Jira Scope Preview</h3>
+                  <p className="ct-small ct-muted">
+                    JQL: <code className="ct-cb-code">{scopePreview.jql || '—'}</code>
+                  </p>
+                </div>
+                {scopePreview.ok && (
+                  <div className="ct-btn-row">
+                    <span className="ct-pill ct-pill-neutral">
+                      Matched: {scopePreview.scannedCount}
+                    </span>
+                    <span className="ct-pill ct-pill-pass">
+                      Population: {scopePreview.atLeast ? 'at least ' : ''}
+                      {scopePreview.populationCount}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {scopePreview.ok ? (
+                scopePreview.previewIssues.length > 0 ? (
+                  <div className="ct-table-wrap">
+                    <table className="ct-table">
+                      <thead>
+                        <tr>
+                          <th>Key</th>
+                          <th>Type &amp; Status</th>
+                          <th>Summary</th>
+                          <th>Assignee</th>
+                          <th>Due Date</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {scopePreview.previewIssues.map((iss) => (
+                          <tr key={iss.key}>
+                            <td className="ct-bold">{iss.key}</td>
+                            <td className="ct-small">
+                              {iss.issueType} · {iss.status}
+                            </td>
+                            <td className="ct-small">{iss.summary}</td>
+                            <td className="ct-small">
+                              {iss.assignee ?? (
+                                <span className="ct-text-fail">Unassigned</span>
+                              )}
+                            </td>
+                            <td className="ct-small">{iss.dueDate ?? '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="ct-small ct-muted">
+                    0 issues matched this JQL scope. Adjust your project or filter, or enable
+                    &ldquo;Allow empty population&rdquo;.
+                  </p>
+                )
+              ) : (
+                <p className="ct-text-fail">{scopePreview.error?.message}</p>
+              )}
+            </div>
+          )}
+
+          {/* Dry-Run Preview Result */}
+          {dryRunResult && (
+            <div className="ct-card ct-plan-box">
+              <div className="ct-card-head">
+                <div>
+                  <h3>Non-Persisted Dry-Run Preview</h3>
+                  <p className="ct-small ct-muted">
+                    Evaluated live without persisting history or triggering audit writes.
+                  </p>
+                </div>
+                <div className="ct-btn-row">
+                  <span className={`ct-pill ct-state-${dryRunResult.previewResult.state}`}>
+                    {STATE_LABELS[dryRunResult.previewResult.state]}
+                  </span>
+                  <span className={`ct-pill ct-conf-${dryRunResult.previewResult.confidence}`}>
+                    {CONFIDENCE_LABELS[dryRunResult.previewResult.confidence]}
+                  </span>
+                </div>
+              </div>
+
+              <OutcomeMeter
+                passed={dryRunResult.previewResult.counts.passed}
+                failed={dryRunResult.previewResult.counts.failed}
+                unknown={dryRunResult.previewResult.counts.unknown}
+                notApplicable={dryRunResult.previewResult.counts.notApplicable}
+              />
+
+              <pre className="ct-pre ct-mt-12">{dryRunResult.ruleDescription}</pre>
             </div>
           )}
         </div>
-
-        {/* Builder Actions */}
-        <div className="ct-btn-row ct-mt-16">
-          {(builderMode === 'jira' || builderMode === 'incident') && (
-            <button
-              type="button"
-              className="ct-btn ct-btn-secondary"
-              disabled={builderBusy !== null}
-              onClick={() => void handlePreviewScope()}
-            >
-              {builderBusy === 'preview' ? 'Previewing...' : '1. Preview Live Scope'}
-            </button>
-          )}
-          <button
-            type="button"
-            className="ct-btn ct-btn-secondary"
-            disabled={builderBusy !== null}
-            onClick={() => void handleDryRun()}
-          >
-            {builderBusy === 'dryrun'
-              ? 'Running Dry-Run...'
-              : builderMode === 'jira' || builderMode === 'incident'
-                ? '2. Dry-Run Preview'
-                : builderMode === 'change'
-                  ? '1. Dry-Run Against Ledger + Live Jira'
-                  : builderMode === 'access_review'
-                    ? '1. Dry-Run Against Access Review Ledger'
-                    : '1. Dry-Run Against Live Confluence'}
-          </button>
-          <button
-            type="submit"
-            className="ct-btn ct-btn-primary"
-            disabled={builderBusy !== null}
-          >
-            {builderBusy === 'save'
-              ? 'Saving...'
-              : editingControl
-                ? `Save Changes (v${editingControl.version + 1}) & Recheck`
-                : builderMode === 'jira' || builderMode === 'incident'
-                  ? '3. Save & Evaluate Control'
-                  : builderMode === 'change'
-                    ? '2. Save & Evaluate Cross-System Control'
-                    : builderMode === 'access_review'
-                      ? '2. Save & Evaluate Access Review Control'
-                      : '2. Save & Evaluate Policy Control'}
-          </button>
-        </div>
       </form>
-
-      {/* Scope Preview Result */}
-      {scopePreview && (
-        <div className="ct-card">
-          <h3>Live Jira Scope Preview</h3>
-          <p className="ct-small ct-muted">
-            JQL: <code>{scopePreview.jql || '—'}</code>
-          </p>
-          {scopePreview.ok ? (
-            <>
-              <p className="ct-mt-8">
-                Matched <strong>{scopePreview.scannedCount}</strong> issue(s);{' '}
-                <strong>
-                  {scopePreview.atLeast ? 'at least ' : ''}
-                  {scopePreview.populationCount}
-                </strong>{' '}
-                in evaluated population.
-              </p>
-              {scopePreview.previewIssues.length > 0 && (
-                <ul className="ct-list ct-small ct-mt-8">
-                  {scopePreview.previewIssues.map((iss) => (
-                    <li key={iss.key}>
-                      <strong>{iss.key}</strong> [{iss.issueType} · {iss.status}] —{' '}
-                      {iss.summary} (Assignee: {iss.assignee ?? 'Unassigned'}, Due:{' '}
-                      {iss.dueDate ?? 'None'})
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </>
-          ) : (
-            <p className="ct-text-fail">{scopePreview.error?.message}</p>
-          )}
-        </div>
-      )}
-
-      {/* Dry-Run Preview Result */}
-      {dryRunResult && (
-        <div className="ct-card">
-          <h3>Non-Persisted Dry-Run Preview</h3>
-          <div className="ct-badge-row ct-mt-8">
-            <span className={`ct-pill ct-state-${dryRunResult.previewResult.state}`}>
-              {STATE_LABELS[dryRunResult.previewResult.state]}
-            </span>
-            <span className={`ct-pill ct-conf-${dryRunResult.previewResult.confidence}`}>
-              {CONFIDENCE_LABELS[dryRunResult.previewResult.confidence]}
-            </span>
-            <span className="ct-meta-inline">
-              Pass: {dryRunResult.previewResult.counts.passed} · Fail:{' '}
-              {dryRunResult.previewResult.counts.failed} · Unknown:{' '}
-              {dryRunResult.previewResult.counts.unknown}
-            </span>
-          </div>
-          <pre className="ct-pre ct-mt-8">{dryRunResult.ruleDescription}</pre>
-        </div>
-      )}
     </section>
   );
 }
+
+// ============================================================================
+// 3. Scoped Modern Builder Styles
+// ============================================================================
+
+const BUILDER_STYLES = `
+  .ct-cb-tpl-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 10px;
+  }
+  .ct-cb-tpl-card {
+    text-align: left;
+    background: #FFFFFF;
+    border: 1px solid #E1E6EE;
+    border-top: 3px solid #D5DCE6;
+    border-radius: 12px;
+    padding: 12px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    cursor: pointer;
+    font-family: inherit;
+    box-shadow: 0 2px 8px rgba(9, 30, 66, 0.03);
+    transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+  }
+  .ct-cb-tpl-card:hover {
+    transform: translateY(-2px);
+    border-color: #85B8FF;
+    box-shadow: 0 6px 16px rgba(12, 102, 228, 0.09);
+  }
+  .ct-cb-tpl-active {
+    background: linear-gradient(180deg, #EEF5FF 0%, #FFFFFF 100%);
+    border-color: #0C66E4;
+    box-shadow: 0 0 0 1px #0C66E4, 0 6px 16px rgba(12, 102, 228, 0.12);
+  }
+  .ct-cb-tone-blue { border-top-color: #0C66E4; }
+  .ct-cb-tone-purple { border-top-color: #6E5DC6; }
+  .ct-cb-tone-teal { border-top-color: #0E7490; }
+  .ct-cb-tone-amber { border-top-color: #D97706; }
+  .ct-cb-tone-green { border-top-color: #1F845A; }
+
+  .ct-cb-tpl-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+  }
+  .ct-cb-tpl-ico {
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ct-cb-ico-blue { background: #E9F2FF; color: #0C66E4; }
+  .ct-cb-ico-purple { background: #F3F0FF; color: #5E4DB2; }
+  .ct-cb-ico-teal { background: #E6FCFF; color: #0E7490; }
+  .ct-cb-ico-amber { background: #FFF7D6; color: #974F0C; }
+  .ct-cb-ico-green { background: #DCFFF1; color: #216E4E; }
+  .ct-cb-tpl-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #091E42;
+  }
+  .ct-cb-tpl-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: #626F86;
+  }
+  .ct-cb-tpl-meta code, .ct-cb-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    background: #EFF2F7;
+    padding: 1px 6px;
+    border-radius: 5px;
+    color: #172B4D;
+  }
+
+  .ct-cb-layout {
+    display: grid;
+    grid-template-columns: 224px minmax(0, 1fr);
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 960px) {
+    .ct-cb-layout {
+      grid-template-columns: 1fr;
+    }
+    .ct-cb-sidebar {
+      position: static !important;
+    }
+    .ct-cb-side-list {
+      flex-direction: row !important;
+      flex-wrap: wrap;
+    }
+  }
+  .ct-cb-sidebar {
+    position: sticky;
+    top: 76px;
+    background: #FFFFFF;
+    border: 1px solid #E1E6EE;
+    border-radius: 14px;
+    padding: 12px 10px;
+    box-shadow: 0 2px 10px rgba(9, 30, 66, 0.035);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ct-cb-side-kicker {
+    font-size: 10px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: #626F86;
+    padding: 2px 8px;
+  }
+  .ct-cb-side-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .ct-cb-side-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: #44546F;
+    border-radius: 9px;
+    padding: 8px 9px;
+    font-size: 12.5px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    cursor: pointer;
+    font-family: inherit;
+    text-align: left;
+  }
+  .ct-cb-side-btn:hover {
+    background: #F4F7FC;
+    color: #091E42;
+  }
+  .ct-cb-side-active {
+    background: #E9F2FF !important;
+    border-color: #BCD6FF;
+    color: #0055CC !important;
+  }
+  .ct-cb-side-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .ct-cb-step-num {
+    font-size: 10px;
+    font-weight: 800;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: #EEF1F6;
+    color: #44546F;
+    padding: 2px 5px;
+    border-radius: 5px;
+  }
+  .ct-cb-side-active .ct-cb-step-num {
+    background: #0C66E4;
+    color: #FFFFFF;
+  }
+  .ct-cb-side-badge {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: #EEF1F6;
+    color: #44546F;
+    max-width: 64px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ct-cb-side-divider {
+    height: 1px;
+    background: #ECEFF5;
+    margin: 2px 6px;
+  }
+  .ct-cb-mode-toggle {
+    border: 1px dashed #C6D0DE;
+    background: #FAFBFC;
+    color: #44546F;
+    border-radius: 8px;
+    padding: 7px 9px;
+    font-size: 11.5px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .ct-cb-mode-all {
+    background: #EEF5FF;
+    border-style: solid;
+    border-color: #85B8FF;
+    color: #0055CC;
+  }
+  .ct-cb-summary-box {
+    background: #F7F9FC;
+    border: 1px solid #E5EAF2;
+    border-radius: 10px;
+    padding: 10px;
+  }
+  .ct-cb-main {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+  }
+  .ct-cb-rule-on {
+    border-color: #BCD6FF !important;
+    background: #F6FAFF !important;
+  }
+  .ct-cb-step-footer {
+    margin-top: 16px;
+    padding-top: 12px;
+    border-top: 1px solid #EEF1F6;
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .ct-cb-action-bar {
+    background: linear-gradient(135deg, #FFFFFF 0%, #F6F9FF 100%);
+    border-color: #CFE0FF;
+    padding: 14px 18px;
+  }
+`;
 
 export default ControlBuilderTab;

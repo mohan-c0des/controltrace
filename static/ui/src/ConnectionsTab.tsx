@@ -1,20 +1,21 @@
 /**
- * ControlTrace v3 — Connections & Live Bitbucket Cloud Tab (WP15D-2 / F22)
+ * ControlTrace v3 — Connections & Live Bitbucket Cloud Tab (UI Batch 4 / F22)
  *
- * Implements Section 10 (F22) & Section 13.1 (Egress Transparency):
- * - Displays Jira, Confluence, Evidence Ledger, and optional Bitbucket Cloud
- *   connection states side by side.
- * - Configures Bitbucket workspace, target repositories, security reviewer
- *   group/handles, lookback window, and optional encrypted access token (stored
- *   exclusively in Forge KVS secrets — never echoed back to the browser).
- * - Runs the 6-part live Bitbucket capability probe (`testBitbucketConnection`)
- *   reporting Repositories, Pull Requests, Approvals, Changed Paths, Merge
- *   Metadata, and Jira Key extraction independently.
- * - Clearly states when Bitbucket is disconnected:
- *   "Live Bitbucket is not connected. This evaluation uses imported evidence."
+ * Preserves 100% of Bitbucket Cloud configuration, encrypted KVS secret handling,
+ * and 6-part live capability diagnostics while adding:
+ * - Elevated 3-source status cards with permission pill matrix
+ * - Shimmer skeleton cards while loading initial state
+ * - Orbiting pulse banner while probing Bitbucket capabilities
+ * - Visual 6-card Capability Diagnostic grid + detailed diagnostic table
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Icon,
+  LoadingPulseBanner,
+  SkeletonCards,
+  Spinner,
+} from './UiPrimitives';
 import {
   callResolver,
   formatDateTime,
@@ -199,7 +200,7 @@ export function ConnectionsTab({
         ? `Bitbucket capabilities verified on workspace "${res.data.workspace}"${
             res.data.checkedRepository ? ` (repo: ${res.data.checkedRepository})` : ''
           }.`
-        : `Bitbucket check completed with missing permissions or empty repository. Review the 6-part capability table below.`,
+        : 'Bitbucket check completed with missing permissions or empty repository. Review the 6-part capability table below.',
     });
   };
 
@@ -211,12 +212,21 @@ export function ConnectionsTab({
 
   return (
     <section className="ct-section">
+      <style>{CONNECTIONS_STYLES}</style>
+
+      {busy === 'test' && (
+        <LoadingPulseBanner
+          title={`Probing 6 Bitbucket Cloud capabilities on "${bbWorkspace}"...`}
+          subtitle="Checking Repositories, Pull Requests, Approvals, Diffstat Paths, Merge Metadata, and Jira Key extraction against api.bitbucket.org."
+        />
+      )}
+
       {/* Platform Evidence Sources Status Overview */}
       <div className="ct-card">
         <div className="ct-card-head">
           <div>
             <h2>Connected Evidence Sources &amp; Permissions</h2>
-            <p className="ct-small ct-muted">
+            <p className="ct-small ct-muted ct-mt-4">
               All evidence sources feed the exact same deterministic evaluator. Without Bitbucket
               enabled, ControlTrace communicates strictly inside your Atlassian Cloud site.
             </p>
@@ -227,77 +237,118 @@ export function ConnectionsTab({
             disabled={loading}
             onClick={() => void loadConnection()}
           >
-            {loading ? 'Refreshing...' : 'Refresh'}
+            {loading ? <Spinner size="xs" /> : <Icon name="refresh" size={14} />}
+            <span>{loading ? 'Refreshing...' : 'Refresh'}</span>
           </button>
         </div>
 
-        <div className="ct-detail-grid">
-          <div className="ct-subbox">
-            <div className="ct-control-title-row">
-              <strong>Jira Cloud</strong>
-              <span
-                className={`ct-pill ${
-                  workspace?.jiraConnected ? 'ct-pill-pass' : 'ct-pill-fail'
-                }`}
-              >
-                {workspace?.jiraConnected ? '● Live' : 'Restricted'}
-              </span>
+        {loading && !conn ? (
+          <SkeletonCards count={3} />
+        ) : (
+          <div className="ct-detail-grid">
+            <div className="ct-conn-card ct-conn-card-jira">
+              <div className="ct-conn-top">
+                <div className="ct-control-title-row">
+                  <span className="ct-conn-ico ct-conn-ico-blue">
+                    <Icon name="shield" size={15} />
+                  </span>
+                  <strong>Jira Cloud</strong>
+                </div>
+                <span
+                  className={`ct-pill ${
+                    workspace?.jiraConnected ? 'ct-pill-pass' : 'ct-pill-fail'
+                  }`}
+                >
+                  {workspace?.jiraConnected ? '● Live' : 'Restricted'}
+                </span>
+              </div>
+              <p className="ct-small ct-muted ct-mt-8">
+                {workspace?.jiraConnected
+                  ? `${workspace.projects.length} accessible project(s) for live C1, C2 & C4 evaluations.`
+                  : workspace?.jiraError ?? 'Jira access unavailable.'}
+              </p>
+              {workspace?.jiraConnected && (
+                <div className="ct-badge-row">
+                  <span
+                    className={`ct-pill ${
+                      workspace.permissions.BROWSE_PROJECTS ? 'ct-pill-pass' : 'ct-pill-fail'
+                    }`}
+                  >
+                    Browse: {workspace.permissions.BROWSE_PROJECTS ? 'Yes' : 'No'}
+                  </span>
+                  <span
+                    className={`ct-pill ${
+                      workspace.permissions.CREATE_ISSUES ? 'ct-pill-pass' : 'ct-pill-warn'
+                    }`}
+                  >
+                    Create: {workspace.permissions.CREATE_ISSUES ? 'Yes' : 'No'}
+                  </span>
+                  <span
+                    className={`ct-pill ${
+                      workspace.permissions.LINK_ISSUES ? 'ct-pill-pass' : 'ct-pill-warn'
+                    }`}
+                  >
+                    Link: {workspace.permissions.LINK_ISSUES ? 'Yes' : 'No'}
+                  </span>
+                </div>
+              )}
             </div>
-            <p className="ct-small ct-muted ct-mt-8">
-              {workspace?.jiraConnected
-                ? `${workspace.projects.length} accessible project(s). Permissions: Browse=${
-                    workspace.permissions.BROWSE_PROJECTS ? 'Yes' : 'No'
-                  }, Create=${workspace.permissions.CREATE_ISSUES ? 'Yes' : 'No'}, Link=${
-                    workspace.permissions.LINK_ISSUES ? 'Yes' : 'No'
-                  }.`
-                : workspace?.jiraError ?? 'Jira access unavailable.'}
-            </p>
-          </div>
 
-          <div className="ct-subbox">
-            <div className="ct-control-title-row">
-              <strong>Confluence Cloud</strong>
-              <span
-                className={`ct-pill ${
-                  workspace?.confluenceConnected ? 'ct-pill-pass' : 'ct-pill-warn'
-                }`}
-              >
-                {workspace?.confluenceConnected ? '● Live' : 'Unavailable'}
-              </span>
+            <div className="ct-conn-card ct-conn-card-conf">
+              <div className="ct-conn-top">
+                <div className="ct-control-title-row">
+                  <span className="ct-conn-ico ct-conn-ico-purple">
+                    <Icon name="file" size={15} />
+                  </span>
+                  <strong>Confluence Cloud</strong>
+                </div>
+                <span
+                  className={`ct-pill ${
+                    workspace?.confluenceConnected ? 'ct-pill-pass' : 'ct-pill-warn'
+                  }`}
+                >
+                  {workspace?.confluenceConnected ? '● Live' : 'Unavailable'}
+                </span>
+              </div>
+              <p className="ct-small ct-muted ct-mt-8">
+                {workspace?.confluenceConnected
+                  ? `${workspace.confluenceSpaces.length} accessible space(s) for C3 policy controls, F23 policy bylines, and F09 evidence publishing.`
+                  : 'ControlTrace cannot read the policy source. Check Confluence permissions, or continue with Jira & offline Markdown reports.'}
+              </p>
             </div>
-            <p className="ct-small ct-muted ct-mt-8">
-              {workspace?.confluenceConnected
-                ? `${workspace.confluenceSpaces.length} accessible space(s) for C3 policy controls, F23 policy bylines, and F09 evidence publishing.`
-                : 'ControlTrace cannot read the policy source. Check Confluence permissions, or continue with Jira & offline Markdown reports.'}
-            </p>
-          </div>
 
-          <div className="ct-subbox">
-            <div className="ct-control-title-row">
-              <strong>Bitbucket Cloud (Optional)</strong>
-              <span
-                className={`ct-pill ${
-                  conn?.enabled
+            <div className="ct-conn-card ct-conn-card-bb">
+              <div className="ct-conn-top">
+                <div className="ct-control-title-row">
+                  <span className="ct-conn-ico ct-conn-ico-green">
+                    <Icon name="plug" size={15} />
+                  </span>
+                  <strong>Bitbucket Cloud (Optional)</strong>
+                </div>
+                <span
+                  className={`ct-pill ${
+                    conn?.enabled
+                      ? report?.connected
+                        ? 'ct-pill-pass'
+                        : 'ct-pill-warn'
+                      : 'ct-pill-neutral'
+                  }`}
+                >
+                  {conn?.enabled
                     ? report?.connected
-                      ? 'ct-pill-pass'
-                      : 'ct-pill-warn'
-                    : 'ct-pill-neutral'
-                }`}
-              >
+                      ? '● Live Connected'
+                      : 'Enabled (Verify)'
+                    : 'Not Connected'}
+                </span>
+              </div>
+              <p className="ct-small ct-muted ct-mt-8">
                 {conn?.enabled
-                  ? report?.connected
-                    ? '● Live Connected'
-                    : 'Enabled (Verify)'
-                  : 'Not Connected'}
-              </span>
+                  ? `Workspace "${conn.workspace}" (${conn.repositories.length} repo filter(s)). Outbound calls go exclusively to https://api.bitbucket.org.`
+                  : 'Live Bitbucket is not connected. Change controls (C2) evaluate imported Evidence Ledger records with Moderate confidence.'}
+              </p>
             </div>
-            <p className="ct-small ct-muted ct-mt-8">
-              {conn?.enabled
-                ? `Workspace "${conn.workspace}" (${conn.repositories.length} repo filter(s)). Outbound calls go exclusively to https://api.bitbucket.org.`
-                : 'Live Bitbucket is not connected. Change controls (C2) evaluate imported Evidence Ledger records with Moderate confidence.'}
-            </p>
           </div>
-        </div>
+        )}
       </div>
 
       {/* Live Bitbucket Cloud Configuration Form */}
@@ -313,7 +364,8 @@ export function ConnectionsTab({
           </div>
           {conn?.hasToken && (
             <span className="ct-pill ct-pill-pass">
-              Encrypted Token Saved ({conn.tokenHint ?? '••••'})
+              <Icon name="lock" size={11} />
+              <span>Encrypted Token Saved ({conn.tokenHint ?? '••••'})</span>
             </span>
           )}
         </div>
@@ -406,15 +458,17 @@ export function ConnectionsTab({
             className="ct-btn ct-btn-primary"
             disabled={busy !== null}
           >
-            {busy === 'save' ? 'Saving...' : 'Save Bitbucket Settings'}
+            {busy === 'save' ? <Spinner size="xs" light /> : <Icon name="check" size={14} />}
+            <span>{busy === 'save' ? 'Saving...' : 'Save Bitbucket Settings'}</span>
           </button>
           <button
             type="button"
-            className="ct-btn ct-btn-secondary"
+            className="ct-btn ct-btn-ghost-accent"
             disabled={busy !== null || !bbWorkspace.trim()}
             onClick={() => void handleTestCapabilities()}
           >
-            {busy === 'test' ? 'Probing Capabilities...' : 'Test 6-Part Capabilities'}
+            {busy === 'test' ? <Spinner size="xs" /> : <Icon name="zap" size={14} />}
+            <span>{busy === 'test' ? 'Probing Capabilities...' : 'Test 6-Part Capabilities'}</span>
           </button>
           {conn?.hasToken && (
             <button
@@ -423,7 +477,8 @@ export function ConnectionsTab({
               disabled={busy !== null}
               onClick={() => void handleClearToken()}
             >
-              {busy === 'clear_token' ? 'Clearing...' : 'Clear Saved Token'}
+              {busy === 'clear_token' ? <Spinner size="xs" /> : <Icon name="x" size={13} />}
+              <span>{busy === 'clear_token' ? 'Clearing...' : 'Clear Saved Token'}</span>
             </button>
           )}
         </div>
@@ -435,7 +490,7 @@ export function ConnectionsTab({
         )}
       </form>
 
-      {/* 6-Part Capability Diagnostics Table */}
+      {/* 6-Part Capability Diagnostics Visual Grid + Table */}
       {report && (
         <div className="ct-card">
           <div className="ct-card-head">
@@ -449,42 +504,35 @@ export function ConnectionsTab({
             <span
               className={`ct-pill ${report.connected ? 'ct-pill-pass' : 'ct-pill-warn'}`}
             >
-              {report.connected ? 'All Required Capabilities Ready' : 'Incomplete Permissions'}
+              {report.connected ? '✓ All Required Capabilities Ready' : 'Incomplete Permissions'}
             </span>
           </div>
 
-          <div className="ct-table-wrap">
-            <table className="ct-table">
-              <thead>
-                <tr>
-                  <th>Capability</th>
-                  <th>Status</th>
-                  <th>Used For</th>
-                  <th>Live Diagnostic Detail</th>
-                </tr>
-              </thead>
-              <tbody>
-                {CAPABILITY_LABELS.map((item) => {
-                  const cap = report.capabilities[item.key];
-                  return (
-                    <tr key={item.key}>
-                      <td className="ct-bold">{item.label}</td>
-                      <td>
-                        <span
-                          className={`ct-pill ${
-                            cap.supported ? 'ct-pill-pass' : 'ct-pill-fail'
-                          }`}
-                        >
-                          {cap.supported ? '✓ Supported' : '✕ Unavailable'}
-                        </span>
-                      </td>
-                      <td className="ct-small ct-muted">{item.purpose}</td>
-                      <td className="ct-small">{cap.detail}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+          <div className="ct-cap-grid">
+            {CAPABILITY_LABELS.map((item) => {
+              const cap = report.capabilities[item.key];
+              return (
+                <div
+                  key={item.key}
+                  className={`ct-cap-card ${
+                    cap.supported ? 'ct-cap-ok' : 'ct-cap-bad'
+                  }`}
+                >
+                  <div className="ct-conn-top">
+                    <strong className="ct-small">{item.label}</strong>
+                    <span
+                      className={`ct-pill ${
+                        cap.supported ? 'ct-pill-pass' : 'ct-pill-fail'
+                      }`}
+                    >
+                      {cap.supported ? '✓ Ready' : '✕ Missing'}
+                    </span>
+                  </div>
+                  <div className="ct-small ct-muted ct-mt-4">{item.purpose}</div>
+                  <div className="ct-cap-detail">{cap.detail}</div>
+                </div>
+              );
+            })}
           </div>
 
           {report.discoveredRepositories.length > 0 && (
@@ -511,5 +559,61 @@ export function ConnectionsTab({
     </section>
   );
 }
+
+// ============================================================================
+// Scoped Modern Styles
+// ============================================================================
+
+const CONNECTIONS_STYLES = `
+  .ct-conn-card {
+    background: linear-gradient(180deg, #FFFFFF 0%, #F8FAFD 100%);
+    border: 1px solid #E1E6EE;
+    border-top: 3px solid #D5DCE6;
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .ct-conn-card-jira { border-top-color: #0C66E4; }
+  .ct-conn-card-conf { border-top-color: #6E5DC6; }
+  .ct-conn-card-bb { border-top-color: #1F845A; }
+  .ct-conn-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .ct-conn-ico {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ct-conn-ico-blue { background: #E9F2FF; color: #0C66E4; }
+  .ct-conn-ico-purple { background: #F3F0FF; color: #5E4DB2; }
+  .ct-conn-ico-green { background: #DCFFF1; color: #216E4E; }
+
+  .ct-cap-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 10px;
+  }
+  .ct-cap-card {
+    border: 1px solid #E1E6EE;
+    border-left: 4px solid #C1C7D0;
+    border-radius: 10px;
+    padding: 11px 13px;
+    background: #FFFFFF;
+  }
+  .ct-cap-ok { border-left-color: #1F845A; background: #FAFFFC; }
+  .ct-cap-bad { border-left-color: #C9372C; background: #FFF9F8; }
+  .ct-cap-detail {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid #EEF1F6;
+    font-size: 11.5px;
+    color: #172B4D;
+  }
+`;
 
 export default ConnectionsTab;

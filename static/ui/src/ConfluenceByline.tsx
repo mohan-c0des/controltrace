@@ -1,15 +1,24 @@
 /**
- * ControlTrace v3 — Confluence Policy Page Byline Dialog (WP15D-1 / F23)
+ * ControlTrace v3 — Confluence Policy Page Byline Dialog (UI Batch 6 / F23)
  *
  * Rendered inside Confluence's `confluence:contentBylineItem` module
  * (`controltrace-policy-byline`) when a user clicks ControlTrace beneath a
- * Confluence page title. Shows every control linked to this policy page
- * (as `policy.pageId`, evaluated as C3 Confluence evidence, or bound as a
- * published ControlTrace Evidence Report) with separate State & Confidence
- * badges, page-level check outcomes, and one-click Recheck.
+ * Confluence page title. Preserves 100% of `getConfluencePolicyControls` &
+ * live `runEvaluation` Recheck behavior while upgrading to:
+ * - Matching dark-slate compact header, top loading bar & shimmer skeleton
+ * - Button spinners on Refresh and live Recheck
+ * - Left-accented control cards with compact `OutcomeMeter` health bars
+ * - Expandable page-level check breakdown so compact dialogs stay clean
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Icon,
+  OutcomeMeter,
+  Spinner,
+  TopLoadingBar,
+  UI_PRIMITIVES_STYLES,
+} from './UiPrimitives';
 import {
   CONFIDENCE_LABELS,
   STATE_LABELS,
@@ -122,12 +131,19 @@ export function ConfluenceByline({
 
   return (
     <div className="ct-cb-root">
+      <style>{UI_PRIMITIVES_STYLES}</style>
       <style>{BYLINE_STYLES}</style>
 
+      <TopLoadingBar
+        active={loading || Boolean(recheckingId)}
+        label="Loading linked policy controls"
+      />
+
+      {/* Compact Dark-Slate Header */}
       <div className="ct-cb-header">
         <div className="ct-cb-brand">
           <span className="ct-cb-logo" aria-hidden="true">
-            CT
+            <Icon name="shield" size={14} />
           </span>
           <div>
             <div className="ct-cb-title">ControlTrace Policy Assurance</div>
@@ -141,27 +157,36 @@ export function ConfluenceByline({
         </div>
         <button
           type="button"
-          className="ct-cb-btn"
+          className="ct-cb-refresh-btn"
           disabled={loading}
           onClick={() => void loadLinkedControls()}
         >
-          {loading ? 'Refreshing...' : 'Refresh'}
+          {loading ? <Spinner size="xs" light /> : <Icon name="refresh" size={12} />}
+          <span>{loading ? 'Refreshing...' : 'Refresh'}</span>
         </button>
       </div>
 
       {statusNotice && (
-        <div className="ct-cb-banner ct-cb-banner-ok">{statusNotice}</div>
+        <div className="ct-cb-banner ct-cb-banner-ok">
+          <Icon name="check" size={14} />
+          <span>{statusNotice}</span>
+        </div>
       )}
 
       {error && (
         <div className="ct-cb-banner ct-cb-banner-err" role="alert">
-          <strong>Error:</strong> {error}
+          <Icon name="alert" size={14} />
+          <span>
+            <strong>Error:</strong> {error}
+          </span>
         </div>
       )}
 
+      {/* Shimmer Loading Skeleton */}
       {loading && !data && (
-        <div className="ct-cb-box ct-cb-muted">
-          Checking ControlTrace controls linked to this Confluence page...
+        <div className="ct-cb-skel-wrap" aria-busy="true" aria-label="Loading policy controls">
+          <div className="ct-skel" style={{ height: 82, borderRadius: 10 }} />
+          <div className="ct-skel" style={{ height: 82, borderRadius: 10 }} />
         </div>
       )}
 
@@ -172,18 +197,20 @@ export function ConfluenceByline({
               <div className="ct-cb-bold">No linked ControlTrace controls yet</div>
               <p className="ct-cb-small ct-cb-muted ct-cb-mt-4">
                 None of the {data.totalControlCount} configured control
-                {data.totalControlCount === 1 ? '' : 's'} currently reference this page
-                as a policy source or evaluated C3 Confluence page. Open{' '}
-                <strong>ControlTrace</strong> in Jira to link this page or create a C3
-                policy freshness control.
+                {data.totalControlCount === 1 ? '' : 's'} currently reference this page as a
+                policy source or evaluated C3 Confluence page. Open{' '}
+                <strong>ControlTrace</strong> in Jira to link this page or create a C3 policy
+                freshness control.
               </p>
             </div>
           ) : (
             <div className="ct-cb-list">
               {data.controls.map((ctrl) => {
                 const isRechecking = recheckingId === ctrl.controlId;
+                const accent = ctrl.state ? `ct-cb-accent-${ctrl.state}` : 'ct-cb-accent-idle';
+
                 return (
-                  <div key={ctrl.controlId} className="ct-cb-card">
+                  <div key={ctrl.controlId} className={`ct-cb-card ${accent}`}>
                     <div className="ct-cb-card-top">
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div className="ct-cb-name">
@@ -222,7 +249,12 @@ export function ConfluenceByline({
                           void handleRecheck(ctrl.controlId, ctrl.controlName)
                         }
                       >
-                        {isRechecking ? 'Rechecking...' : 'Recheck'}
+                        {isRechecking ? (
+                          <Spinner size="xs" light />
+                        ) : (
+                          <Icon name="play" size={11} />
+                        )}
+                        <span>{isRechecking ? 'Rechecking...' : 'Recheck'}</span>
                       </button>
                     </div>
 
@@ -231,18 +263,26 @@ export function ConfluenceByline({
                     </p>
 
                     {ctrl.counts && (
-                      <div className="ct-cb-small ct-cb-muted ct-cb-mt-4">
-                        Control totals: <strong>{ctrl.counts.passed}</strong> pass ·{' '}
-                        <strong>{ctrl.counts.failed}</strong> fail ·{' '}
-                        <strong>{ctrl.counts.unknown}</strong> unknown · Evaluated{' '}
-                        {formatDateTime(ctrl.evaluatedAt ?? undefined)}
+                      <div className="ct-cb-mt-6">
+                        <OutcomeMeter
+                          passed={ctrl.counts.passed}
+                          failed={ctrl.counts.failed}
+                          unknown={ctrl.counts.unknown}
+                          notApplicable={ctrl.counts.notApplicable}
+                        />
+                        <div className="ct-cb-small ct-cb-muted ct-cb-mt-4">
+                          Evaluated {formatDateTime(ctrl.evaluatedAt ?? undefined)}
+                        </div>
                       </div>
                     )}
 
                     {ctrl.staleMarker && (
                       <div className="ct-cb-banner ct-cb-banner-warn ct-cb-mt-6">
-                        <strong>Evidence changed since last evaluation.</strong>{' '}
-                        {ctrl.staleMarker.reason}
+                        <Icon name="clock" size={13} />
+                        <span>
+                          <strong>Evidence changed since last evaluation.</strong>{' '}
+                          {ctrl.staleMarker.reason}
+                        </span>
                       </div>
                     )}
 
@@ -253,7 +293,11 @@ export function ConfluenceByline({
                             key={`${chk.ruleId}-${idx}`}
                             className="ct-cb-check-row"
                           >
-                            <span className={`ct-cb-pill ct-cb-out-${chk.status}`}>
+                            <span
+                              className={`ct-cb-pill ${
+                                chk.excepted ? 'ct-cb-out-pass' : `ct-cb-out-${chk.status}`
+                              }`}
+                            >
                               {chk.excepted ? 'Excepted' : chk.status}
                             </span>
                             <span className="ct-cb-small">
@@ -277,15 +321,15 @@ export function ConfluenceByline({
 }
 
 // ============================================================================
-// 3. Scoped Styles
+// 3. Scoped Modern Styles for Confluence Byline Dialog
 // ============================================================================
 
 const BYLINE_STYLES = `
   .ct-cb-root {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, sans-serif;
     color: #172B4D;
-    background: #FFFFFF;
-    padding: 12px 14px;
+    background: #F4F6FA;
+    padding: 10px 12px 14px;
     font-size: 13px;
     box-sizing: border-box;
   }
@@ -294,70 +338,119 @@ const BYLINE_STYLES = `
     justify-content: space-between;
     align-items: center;
     gap: 10px;
-    margin-bottom: 12px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #0D1B36 0%, #16325C 70%, #1D3E78 100%);
+    color: #FFFFFF;
+    margin-bottom: 10px;
   }
   .ct-cb-brand {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 9px;
   }
   .ct-cb-logo {
-    width: 26px;
-    height: 26px;
-    border-radius: 6px;
-    background: #0C66E4;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, #2684FF 0%, #5E4DB2 100%);
     color: #FFFFFF;
-    font-weight: 700;
-    font-size: 11px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
   }
-  .ct-cb-title { font-size: 14px; font-weight: 700; }
-  .ct-cb-sub { font-size: 11px; color: #626F86; }
-  .ct-cb-btn {
-    border: 1px solid #DCDFE4;
-    background: #F7F8F9;
-    color: #172B4D;
-    border-radius: 5px;
+  .ct-cb-title { font-size: 13.5px; font-weight: 700; color: #FFFFFF; }
+  .ct-cb-sub { font-size: 11px; color: rgba(255, 255, 255, 0.78); }
+  .ct-cb-sub code {
+    background: rgba(255, 255, 255, 0.14);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: #E9F2FF;
+  }
+  .ct-cb-refresh-btn {
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(255, 255, 255, 0.12);
+    color: #FFFFFF;
+    border-radius: 7px;
     padding: 5px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    font-family: inherit;
+  }
+  .ct-cb-refresh-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.22);
+  }
+  .ct-cb-refresh-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+
+  .ct-cb-skel-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ct-cb-btn {
+    border: 1px solid #D5DCE6;
+    background: #FFFFFF;
+    color: #172B4D;
+    border-radius: 7px;
+    padding: 5px 11px;
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
     white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: inherit;
   }
   .ct-cb-btn-primary {
     background: #0C66E4;
     border-color: #0C66E4;
     color: #FFFFFF;
+    box-shadow: 0 2px 6px rgba(12, 102, 228, 0.22);
   }
+  .ct-cb-btn-primary:hover:not(:disabled) { background: #0055CC; }
   .ct-cb-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
   .ct-cb-list { display: flex; flex-direction: column; gap: 10px; }
   .ct-cb-box {
-    background: #F7F8F9;
-    border: 1px solid #DFE1E6;
-    border-radius: 6px;
-    padding: 10px 12px;
+    background: #FFFFFF;
+    border: 1px solid #E1E6EE;
+    border-radius: 10px;
+    padding: 12px 14px;
   }
   .ct-cb-card {
-    background: #FAFBFC;
-    border: 1px solid #DCDFE4;
-    border-radius: 6px;
-    padding: 10px 12px;
+    background: #FFFFFF;
+    border: 1px solid #E1E6EE;
+    border-left: 4px solid #B3BAC5;
+    border-radius: 10px;
+    padding: 11px 13px;
+    box-shadow: 0 2px 6px rgba(9, 30, 66, 0.03);
   }
+  .ct-cb-accent-ready_for_review { border-left-color: #1F845A; }
+  .ct-cb-accent-degraded { border-left-color: #C9372C; }
+  .ct-cb-accent-at_risk { border-left-color: #CF9F02; }
+  .ct-cb-accent-insufficient_evidence { border-left-color: #D97706; }
+  .ct-cb-accent-blocked { border-left-color: #6E5DC6; }
+
   .ct-cb-card-top {
     display: flex;
     justify-content: space-between;
     align-items: flex-start;
     gap: 8px;
   }
-  .ct-cb-name { font-size: 13px; font-weight: 700; }
+  .ct-cb-name { font-size: 13.5px; font-weight: 700; color: #091E42; }
   .ct-cb-ver {
     font-size: 10px;
-    background: #EBECF0;
+    background: #EFF2F7;
     color: #44546F;
-    padding: 1px 5px;
-    border-radius: 4px;
+    padding: 1px 6px;
+    border-radius: 5px;
     margin-left: 4px;
   }
   .ct-cb-badges {
@@ -371,7 +464,7 @@ const BYLINE_STYLES = `
     align-items: center;
     padding: 2px 8px;
     border-radius: 999px;
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 700;
     white-space: nowrap;
   }
@@ -388,37 +481,36 @@ const BYLINE_STYLES = `
     background: #FFECEB;
     color: #AE2E24;
   }
-  .ct-cb-state-blocked, .ct-cb-conf-unknown {
-    background: #F3F0FF;
-    color: #5E4DB2;
-  }
-  .ct-cb-state-insufficient_evidence, .ct-cb-conf-low {
-    background: #FFF3EB;
-    color: #A54800;
-  }
+  .ct-cb-state-blocked, .ct-cb-conf-unknown { background: #F3F0FF; color: #5E4DB2; }
+  .ct-cb-state-insufficient_evidence, .ct-cb-conf-low { background: #FFF3EB; color: #A54800; }
+
   .ct-cb-banner {
-    border-radius: 5px;
-    padding: 7px 10px;
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    border-radius: 8px;
+    padding: 8px 10px;
     font-size: 12px;
     margin-bottom: 8px;
   }
   .ct-cb-banner-ok { background: #DCFFF1; border: 1px solid #7EE2B8; color: #216E4E; }
   .ct-cb-banner-warn { background: #FFF7D6; border: 1px solid #F5CD47; color: #7F5F01; }
   .ct-cb-banner-err { background: #FFECEB; border: 1px solid #FD9891; color: #AE2E24; }
+
   .ct-cb-checks { display: flex; flex-direction: column; gap: 5px; }
   .ct-cb-check-row {
     display: flex;
     align-items: flex-start;
     gap: 6px;
-    background: #FFFFFF;
-    border: 1px solid #EBECF0;
-    border-radius: 5px;
-    padding: 6px 8px;
+    background: #FAFCFF;
+    border: 1px solid #E5EAF2;
+    border-radius: 8px;
+    padding: 6px 9px;
   }
   .ct-cb-disclaimer {
     margin-top: 12px;
     padding-top: 8px;
-    border-top: 1px solid #EBECF0;
+    border-top: 1px solid #E1E6EE;
     font-size: 11px;
     color: #626F86;
   }

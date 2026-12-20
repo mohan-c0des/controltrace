@@ -1,21 +1,16 @@
 /**
- * ControlTrace v3 — Operational Coverage Dashboard (WP14A / F17)
+ * ControlTrace v3 — Operational Coverage Dashboard (UI Batch 3 / F17)
  *
- * Implements Section 10 (F17): a compact operational summary on the Overview
- * tab where every single count is interactive and drills down into the matching
- * controls or exceptions — no unclickable vanity numbers.
+ * Implements Section 10 (F17): an interactive operational summary on the
+ * Overview workspace where every metric card drills down into the exact
+ * matching controls or cross-control exceptions — zero unclickable vanity stats.
  *
- * Cards:
- * - Total Configured Controls (clears active filter)
- * - Ready for Review (`ready_for_review`)
- * - Degraded / At Risk (`degraded` | `at_risk`)
- * - Insufficient / Blocked (`insufficient_evidence` | `blocked`)
- * - Stale Evaluations (`staleMarker !== null`)
- * - Controls With Open Findings (`activeFindingCount > 0`)
- * - Expiring / Expired Exceptions (expands cross-control exception drill-down)
+ * Preserves 100% of existing props, types, and `filterCoverageControls` parity
+ * while upgrading visual hierarchy, icons, and loading animations.
  */
 
 import React, { useMemo, useState } from 'react';
+import { Icon, SkeletonTable, Spinner, type IconName } from './UiPrimitives';
 
 // ============================================================================
 // 1. Structural Prop Contracts (Compatible with App.tsx View Models)
@@ -299,128 +294,153 @@ export function CoverageDashboard({
   const hasActiveFilters =
     activeFilter !== 'all' || modeFilter !== 'all' || searchQuery.trim().length > 0;
 
+  const cards: {
+    id: string;
+    filterKey?: CoverageFilterKey;
+    label: string;
+    value: number;
+    sub: string;
+    icon: IconName;
+    tone: 'blue' | 'pass' | 'fail' | 'purple' | 'warn' | 'slate';
+    active: boolean;
+    onClick: () => void;
+    isExceptions?: boolean;
+  }[] = [
+    {
+      id: 'all',
+      filterKey: 'all',
+      label: 'All Controls',
+      value: metrics.total,
+      sub:
+        metrics.unevaluated > 0
+          ? `${metrics.unevaluated} not yet evaluated`
+          : 'Click to show all',
+      icon: 'shield',
+      tone: 'blue',
+      active: activeFilter === 'all',
+      onClick: () => onFilterChange('all'),
+    },
+    {
+      id: 'ready',
+      filterKey: 'ready',
+      label: 'Ready for Review',
+      value: metrics.ready,
+      sub: 'Complete & passing checks',
+      icon: 'check',
+      tone: 'pass',
+      active: activeFilter === 'ready',
+      onClick: () => toggleFilter('ready'),
+    },
+    {
+      id: 'attention',
+      filterKey: 'attention',
+      label: 'Degraded / At Risk',
+      value: metrics.attention,
+      sub: 'Active failing rules',
+      icon: 'alert',
+      tone: 'fail',
+      active: activeFilter === 'attention',
+      onClick: () => toggleFilter('attention'),
+    },
+    {
+      id: 'incomplete',
+      filterKey: 'incomplete',
+      label: 'Insufficient / Blocked',
+      value: metrics.incomplete,
+      sub:
+        metrics.truncatedCount > 0
+          ? `${metrics.truncatedCount} truncated scope(s)`
+          : 'Missing or blocked evidence',
+      icon: 'lock',
+      tone: 'purple',
+      active: activeFilter === 'incomplete',
+      onClick: () => toggleFilter('incomplete'),
+    },
+    {
+      id: 'stale',
+      filterKey: 'stale',
+      label: 'Stale Evaluations',
+      value: metrics.stale,
+      sub: 'Evidence changed since run',
+      icon: 'refresh',
+      tone: metrics.stale > 0 ? 'warn' : 'slate',
+      active: activeFilter === 'stale',
+      onClick: () => toggleFilter('stale'),
+    },
+    {
+      id: 'with_findings',
+      filterKey: 'with_findings',
+      label: 'Open Findings',
+      value: metrics.totalOpenFindings,
+      sub: `Across ${metrics.withFindings} control${metrics.withFindings === 1 ? '' : 's'}`,
+      icon: 'listChecks',
+      tone: metrics.totalOpenFindings > 0 ? 'fail' : 'slate',
+      active: activeFilter === 'with_findings',
+      onClick: () => toggleFilter('with_findings'),
+    },
+    {
+      id: 'exceptions',
+      label: 'Exceptions Watch',
+      value: metrics.attentionExceptions,
+      sub: `${metrics.expiringExceptions} expiring · ${metrics.expiredExceptions} expired · ${exceptions.length} total`,
+      icon: 'clock',
+      tone:
+        metrics.expiredExceptions > 0
+          ? 'fail'
+          : metrics.expiringExceptions > 0
+            ? 'warn'
+            : 'slate',
+      active: showExceptionsDrawer,
+      onClick: () => setShowExceptionsDrawer((prev) => !prev),
+      isExceptions: true,
+    },
+  ];
+
   return (
     <div className="ct-cov-wrap">
       <style>{COVERAGE_STYLES}</style>
 
-      {/* Interactive Coverage Cards — Every Number Drills Down */}
+      {/* Interactive Coverage Cards — Every Metric Drills Down */}
       <div className="ct-cov-grid" role="group" aria-label="Control coverage summary filters">
-        <button
-          type="button"
-          className={`ct-cov-card ${activeFilter === 'all' ? 'ct-cov-card-active' : ''}`}
-          aria-pressed={activeFilter === 'all'}
-          onClick={() => onFilterChange('all')}
-        >
-          <span className="ct-cov-label">All Controls</span>
-          <span className="ct-cov-value">{metrics.total}</span>
-          <span className="ct-cov-sub">
-            {metrics.unevaluated > 0
-              ? `${metrics.unevaluated} not yet evaluated`
-              : 'Click to show all'}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className={`ct-cov-card ${activeFilter === 'ready' ? 'ct-cov-card-active' : ''}`}
-          aria-pressed={activeFilter === 'ready'}
-          onClick={() => toggleFilter('ready')}
-        >
-          <span className="ct-cov-label">Ready for Review</span>
-          <span className="ct-cov-value ct-cov-pass">{metrics.ready}</span>
-          <span className="ct-cov-sub">Complete &amp; passing checks</span>
-        </button>
-
-        <button
-          type="button"
-          className={`ct-cov-card ${activeFilter === 'attention' ? 'ct-cov-card-active' : ''}`}
-          aria-pressed={activeFilter === 'attention'}
-          onClick={() => toggleFilter('attention')}
-        >
-          <span className="ct-cov-label">Degraded / At Risk</span>
-          <span className="ct-cov-value ct-cov-fail">{metrics.attention}</span>
-          <span className="ct-cov-sub">Active failing rules</span>
-        </button>
-
-        <button
-          type="button"
-          className={`ct-cov-card ${activeFilter === 'incomplete' ? 'ct-cov-card-active' : ''}`}
-          aria-pressed={activeFilter === 'incomplete'}
-          onClick={() => toggleFilter('incomplete')}
-        >
-          <span className="ct-cov-label">Insufficient / Blocked</span>
-          <span className="ct-cov-value ct-cov-purple">{metrics.incomplete}</span>
-          <span className="ct-cov-sub">
-            {metrics.truncatedCount > 0
-              ? `${metrics.truncatedCount} truncated scope(s)`
-              : 'Missing or blocked evidence'}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className={`ct-cov-card ${activeFilter === 'stale' ? 'ct-cov-card-active' : ''}`}
-          aria-pressed={activeFilter === 'stale'}
-          onClick={() => toggleFilter('stale')}
-        >
-          <span className="ct-cov-label">Stale Evaluations</span>
-          <span className={`ct-cov-value ${metrics.stale > 0 ? 'ct-cov-warn' : ''}`}>
-            {metrics.stale}
-          </span>
-          <span className="ct-cov-sub">Evidence changed since run</span>
-        </button>
-
-        <button
-          type="button"
-          className={`ct-cov-card ${
-            activeFilter === 'with_findings' ? 'ct-cov-card-active' : ''
-          }`}
-          aria-pressed={activeFilter === 'with_findings'}
-          onClick={() => toggleFilter('with_findings')}
-        >
-          <span className="ct-cov-label">Open Findings</span>
-          <span className="ct-cov-value">{metrics.totalOpenFindings}</span>
-          <span className="ct-cov-sub">
-            Across {metrics.withFindings} control{metrics.withFindings === 1 ? '' : 's'}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className={`ct-cov-card ${showExceptionsDrawer ? 'ct-cov-card-active' : ''}`}
-          aria-expanded={showExceptionsDrawer}
-          onClick={() => setShowExceptionsDrawer((prev) => !prev)}
-        >
-          <span className="ct-cov-label">Exceptions Watch</span>
-          <span
-            className={`ct-cov-value ${
-              metrics.expiredExceptions > 0
-                ? 'ct-cov-fail'
-                : metrics.expiringExceptions > 0
-                  ? 'ct-cov-warn'
-                  : ''
+        {cards.map((card) => (
+          <button
+            key={card.id}
+            type="button"
+            className={`ct-cov-card ct-cov-tone-${card.tone} ${
+              card.active ? 'ct-cov-card-active' : ''
             }`}
+            aria-pressed={card.isExceptions ? undefined : card.active}
+            aria-expanded={card.isExceptions ? card.active : undefined}
+            onClick={card.onClick}
           >
-            {metrics.attentionExceptions}
-          </span>
-          <span className="ct-cov-sub">
-            {metrics.expiringExceptions} expiring · {metrics.expiredExceptions} expired ·{' '}
-            {exceptions.length} total
-          </span>
-        </button>
+            <div className="ct-cov-card-top">
+              <span className="ct-cov-label">{card.label}</span>
+              <span className={`ct-cov-icon ct-cov-ico-${card.tone}`}>
+                <Icon name={card.icon} size={13} />
+              </span>
+            </div>
+            <span className={`ct-cov-value ct-cov-val-${card.tone}`}>{card.value}</span>
+            <span className="ct-cov-sub">{card.sub}</span>
+          </button>
+        ))}
       </div>
 
       {/* Filter & Search Toolbar */}
       <div className="ct-cov-toolbar">
         <div className="ct-cov-toolbar-left">
-          <input
-            type="search"
-            className="ct-cov-search"
-            value={searchQuery}
-            onChange={(e) => onSearchQueryChange(e.target.value)}
-            placeholder="Filter controls by name, statement, or owner..."
-            aria-label="Filter controls"
-          />
+          <div className="ct-cov-search-wrap">
+            <span className="ct-cov-search-ico" aria-hidden="true">
+              <Icon name="sliders" size={14} />
+            </span>
+            <input
+              type="search"
+              className="ct-cov-search"
+              value={searchQuery}
+              onChange={(e) => onSearchQueryChange(e.target.value)}
+              placeholder="Search controls by name, statement, or owner..."
+              aria-label="Filter controls"
+            />
+          </div>
 
           <div className="ct-cov-mode-group" role="group" aria-label="Evidence mode filter">
             {(['all', 'live', 'imported', 'manual'] as CoverageModeFilter[]).map((mode) => (
@@ -472,8 +492,11 @@ export function CoverageDashboard({
           <div className="ct-cov-exc-head">
             <div>
               <h3 className="ct-cov-exc-title">
-                Tenant Exceptions Watchlist ({displayedExceptions.length} shown of{' '}
-                {exceptions.length})
+                <Icon name="clock" size={15} />
+                <span>
+                  Tenant Exceptions Watchlist ({displayedExceptions.length} shown of{' '}
+                  {exceptions.length})
+                </span>
               </h3>
               <p className="ct-cov-exc-sub">
                 Expiring exceptions warn 14 days before expiry; expired exceptions stop covering
@@ -504,7 +527,12 @@ export function CoverageDashboard({
                   disabled={loadingExceptions}
                   onClick={onRefreshExceptions}
                 >
-                  {loadingExceptions ? 'Refreshing...' : 'Refresh'}
+                  {loadingExceptions ? (
+                    <Spinner size="xs" />
+                  ) : (
+                    <Icon name="refresh" size={12} />
+                  )}
+                  <span>{loadingExceptions ? 'Refreshing...' : 'Refresh'}</span>
                 </button>
               )}
               <button
@@ -517,7 +545,9 @@ export function CoverageDashboard({
             </div>
           </div>
 
-          {displayedExceptions.length === 0 ? (
+          {loadingExceptions && exceptions.length === 0 ? (
+            <SkeletonTable rows={3} />
+          ) : displayedExceptions.length === 0 ? (
             <p className="ct-cov-exc-empty">
               {exceptionFilter === 'attention'
                 ? 'No pending, expiring, or expired exceptions right now.'
@@ -576,7 +606,7 @@ export function CoverageDashboard({
 }
 
 // ============================================================================
-// 4. Scoped Styles
+// 4. Scoped Modern Styles
 // ============================================================================
 
 const COVERAGE_STYLES = `
@@ -587,56 +617,89 @@ const COVERAGE_STYLES = `
   }
   .ct-cov-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-    gap: 10px;
+    grid-template-columns: repeat(auto-fit, minmax(156px, 1fr));
+    gap: 11px;
   }
   .ct-cov-card {
     text-align: left;
     background: #FFFFFF;
-    border: 1px solid #DCDFE4;
-    border-radius: 8px;
-    padding: 12px 14px;
+    border: 1px solid #E1E6EE;
+    border-top: 3px solid #D5DCE6;
+    border-radius: 12px;
+    padding: 13px 14px;
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
     cursor: pointer;
-    transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
     font-family: inherit;
+    box-shadow: 0 2px 8px rgba(9, 30, 66, 0.03);
+    transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
   }
   .ct-cov-card:hover {
-    border-color: #0C66E4;
-    background: #FAFBFC;
+    transform: translateY(-2px);
+    border-color: #85B8FF;
+    box-shadow: 0 6px 16px rgba(12, 102, 228, 0.09);
   }
   .ct-cov-card:focus-visible {
     outline: 2px solid #0C66E4;
     outline-offset: 2px;
   }
   .ct-cov-card-active {
+    background: linear-gradient(180deg, #EEF5FF 0%, #FFFFFF 100%);
     border-color: #0C66E4;
-    background: #E9F2FF;
-    box-shadow: 0 0 0 1px #0C66E4;
+    box-shadow: 0 0 0 1px #0C66E4, 0 6px 16px rgba(12, 102, 228, 0.12);
   }
+  .ct-cov-tone-blue { border-top-color: #0C66E4; }
+  .ct-cov-tone-pass { border-top-color: #1F845A; }
+  .ct-cov-tone-fail { border-top-color: #C9372C; }
+  .ct-cov-tone-purple { border-top-color: #6E5DC6; }
+  .ct-cov-tone-warn { border-top-color: #D97706; }
+  .ct-cov-tone-slate { border-top-color: #97A0AF; }
+
+  .ct-cov-card-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+  }
+  .ct-cov-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .ct-cov-ico-blue { background: #E9F2FF; color: #0C66E4; }
+  .ct-cov-ico-pass { background: #DCFFF1; color: #216E4E; }
+  .ct-cov-ico-fail { background: #FFECEB; color: #AE2E24; }
+  .ct-cov-ico-purple { background: #F3F0FF; color: #5E4DB2; }
+  .ct-cov-ico-warn { background: #FFF7D6; color: #974F0C; }
+  .ct-cov-ico-slate { background: #F1F2F4; color: #44546F; }
+
   .ct-cov-label {
-    font-size: 10px;
-    font-weight: 700;
+    font-size: 10.5px;
+    font-weight: 800;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    color: #626F86;
+    color: #5E6C84;
   }
   .ct-cov-value {
-    font-size: 22px;
-    font-weight: 700;
-    color: #172B4D;
-    line-height: 1.2;
+    font-size: 24px;
+    font-weight: 800;
+    color: #091E42;
+    line-height: 1.15;
   }
+  .ct-cov-val-pass { color: #1F845A; }
+  .ct-cov-val-fail { color: #AE2E24; }
+  .ct-cov-val-warn { color: #974F0C; }
+  .ct-cov-val-purple { color: #5E4DB2; }
   .ct-cov-sub {
     font-size: 11px;
     color: #626F86;
+    line-height: 1.3;
   }
-  .ct-cov-pass { color: #216E4E; }
-  .ct-cov-fail { color: #AE2E24; }
-  .ct-cov-warn { color: #974F0C; }
-  .ct-cov-purple { color: #5E4DB2; }
 
   .ct-cov-toolbar {
     display: flex;
@@ -645,9 +708,10 @@ const COVERAGE_STYLES = `
     align-items: center;
     gap: 10px;
     background: #FFFFFF;
-    border: 1px solid #DCDFE4;
-    border-radius: 8px;
+    border: 1px solid #E1E6EE;
+    border-radius: 12px;
     padding: 10px 14px;
+    box-shadow: 0 2px 8px rgba(9, 30, 66, 0.025);
   }
   .ct-cov-toolbar-left {
     display: flex;
@@ -661,16 +725,36 @@ const COVERAGE_STYLES = `
     align-items: center;
     gap: 10px;
   }
+  .ct-cov-search-wrap {
+    position: relative;
+    flex: 1 1 240px;
+    min-width: 190px;
+    display: flex;
+    align-items: center;
+  }
+  .ct-cov-search-ico {
+    position: absolute;
+    left: 10px;
+    color: #7A869A;
+    pointer-events: none;
+    display: inline-flex;
+  }
   .ct-cov-search {
-    flex: 1 1 220px;
-    min-width: 180px;
-    padding: 7px 10px;
-    border: 1px solid #C1C7D0;
-    border-radius: 6px;
+    width: 100%;
+    padding: 7px 11px 7px 32px;
+    border: 1px solid #C6D0DE;
+    border-radius: 8px;
     font-size: 13px;
     font-family: inherit;
     color: #172B4D;
+    background: #FAFCFF;
+    transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+  }
+  .ct-cov-search:focus {
+    outline: none;
     background: #FFFFFF;
+    border-color: #0C66E4;
+    box-shadow: 0 0 0 3px rgba(12, 102, 228, 0.14);
   }
   .ct-cov-mode-group {
     display: flex;
@@ -678,18 +762,26 @@ const COVERAGE_STYLES = `
     gap: 6px;
   }
   .ct-cov-chip {
-    border: 1px solid #DCDFE4;
-    background: #F7F8F9;
+    border: 1px solid #D5DCE6;
+    background: #F7F9FC;
     color: #44546F;
     border-radius: 999px;
-    padding: 4px 10px;
+    padding: 5px 11px;
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
     font-family: inherit;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
   }
-  .ct-cov-chip:hover {
-    background: #EBECF0;
+  .ct-cov-chip:hover:not(:disabled) {
+    background: #EBEEF4;
+  }
+  .ct-cov-chip:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
   }
   .ct-cov-chip-active {
     background: #0C66E4;
@@ -713,10 +805,11 @@ const COVERAGE_STYLES = `
   }
 
   .ct-cov-exc-panel {
-    background: #FFFFFF;
+    background: linear-gradient(180deg, #FFFFFF 0%, #F9FBFF 100%);
     border: 1px solid #85B8FF;
-    border-radius: 8px;
-    padding: 14px 16px;
+    border-radius: 14px;
+    padding: 16px 18px;
+    box-shadow: 0 4px 16px rgba(12, 102, 228, 0.08);
   }
   .ct-cov-exc-head {
     display: flex;
@@ -724,12 +817,15 @@ const COVERAGE_STYLES = `
     justify-content: space-between;
     align-items: flex-start;
     gap: 10px;
-    margin-bottom: 10px;
+    margin-bottom: 12px;
   }
   .ct-cov-exc-title {
     margin: 0;
-    font-size: 14px;
-    color: #172B4D;
+    font-size: 14.5px;
+    color: #091E42;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
   }
   .ct-cov-exc-sub {
     margin: 3px 0 0;
@@ -751,27 +847,31 @@ const COVERAGE_STYLES = `
   .ct-cov-table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 12px;
+    font-size: 12.5px;
   }
   .ct-cov-table th {
     text-align: left;
-    padding: 7px 9px;
-    border-bottom: 2px solid #DFE1E6;
-    font-size: 10px;
+    padding: 8px 10px;
+    border-bottom: 2px solid #E1E6EE;
+    font-size: 10.5px;
     text-transform: uppercase;
+    letter-spacing: 0.04em;
     color: #626F86;
   }
   .ct-cov-table td {
-    padding: 8px 9px;
-    border-bottom: 1px solid #EBECF0;
+    padding: 9px 10px;
+    border-bottom: 1px solid #EEF1F6;
     vertical-align: top;
+  }
+  .ct-cov-table tbody tr:hover td {
+    background: #F4F8FF;
   }
   .ct-cov-bold { font-weight: 600; color: #172B4D; }
   .ct-cov-muted { color: #626F86; font-size: 11px; }
   .ct-cov-pill {
     display: inline-flex;
     align-items: center;
-    padding: 2px 8px;
+    padding: 2px 9px;
     border-radius: 999px;
     font-size: 11px;
     font-weight: 700;

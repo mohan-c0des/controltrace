@@ -1,22 +1,25 @@
 /**
- * ControlTrace v3 — Read-Only Jira Issue Panel (WP13C1 / F16)
+ * ControlTrace v3 — Read-Only Jira Issue Panel (UI Batch 6 / F16)
  *
  * Rendered inside Jira's `jira:issuePanel` module (`controltrace-issue-panel`)
- * when an engineer opens an issue. Calls `getIssuePanelFindings` to display:
- * - Every evaluated ControlTrace control touching this issue (directly as Jira
- *   evidence or via cross-system `ChangeEvidence.linkedJiraKeys`).
- * - Separate deterministic Control State and Evidence Confidence badges.
- * - Stale-evidence warning when the issue changed after the last evaluation.
- * - Per-rule check breakdown (Pass / Fail / Unknown / N/A / Excepted) and
- *   active findings with triage status, uncertainty notes, and source citations.
- * - Mandatory non-certification readiness disclaimer.
- *
- * Strictly read-only per Section 10 (F16): engineers inspect findings right
- * inside Jira and navigate to the ControlTrace project page to triage/recheck.
+ * when an engineer opens an issue. Preserves 100% of `getIssuePanelFindings`
+ * read-only behavior, stale warnings, triage/exception visibility, and
+ * non-certification disclaimer while upgrading to:
+ * - Matching dark-slate compact header with shield mark & top loading bar
+ * - Animated shimmer skeleton on initial load & button spinner on Refresh
+ * - Left-accented control cards with compact `OutcomeMeter` pass/fail bars
+ * - Compact Findings / Rule Checks inner tabs inside expanded cards
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { invoke, router } from '@forge/bridge';
+import {
+  Icon,
+  OutcomeMeter,
+  Spinner,
+  TopLoadingBar,
+  UI_PRIMITIVES_STYLES,
+} from './UiPrimitives';
 
 // ============================================================================
 // 1. View-Model Types (Mirrors `getIssuePanelFindings` in src/resolvers/index.ts)
@@ -187,6 +190,7 @@ export function IssuePanel({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedControls, setExpandedControls] = useState<Record<string, boolean>>({});
+  const [cardSubTab, setCardSubTab] = useState<Record<string, 'findings' | 'checks'>>({});
 
   const loadFindings = useCallback(async () => {
     setLoading(true);
@@ -206,14 +210,16 @@ export function IssuePanel({
         setData(null);
       } else {
         setData(res.data);
-        // Auto-expand any control that has failing or unknown checks on this issue.
         const initialExpand: Record<string, boolean> = {};
+        const initialTabs: Record<string, 'findings' | 'checks'> = {};
         for (const ctrl of res.data.controls) {
           if (ctrl.failedCount > 0 || ctrl.unknownCount > 0) {
             initialExpand[ctrl.controlId] = true;
           }
+          initialTabs[ctrl.controlId] = ctrl.findings.length > 0 ? 'findings' : 'checks';
         }
         setExpandedControls(initialExpand);
+        setCardSubTab(initialTabs);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -244,57 +250,64 @@ export function IssuePanel({
 
   return (
     <div className="ct-ip-root">
+      <style>{UI_PRIMITIVES_STYLES}</style>
       <style>{ISSUE_PANEL_STYLES}</style>
 
-      {/* Compact Header */}
+      <TopLoadingBar active={loading} label="Loading ControlTrace findings" />
+
+      {/* Compact Dark-Slate Header */}
       <div className="ct-ip-header">
         <div className="ct-ip-title-group">
           <span className="ct-ip-logo" aria-hidden="true">
-            CT
+            <Icon name="shield" size={14} />
           </span>
           <div>
             <div className="ct-ip-title">
               ControlTrace Assurance{data?.issueKey ? ` · ${data.issueKey}` : ''}
             </div>
             <div className="ct-ip-subtitle">
-              Read-only evidence findings for this Jira issue
+              Read-only deterministic evidence findings for this Jira issue
             </div>
           </div>
         </div>
 
-        <div className="ct-ip-actions">
-          <button
-            type="button"
-            className="ct-ip-btn"
-            disabled={loading}
-            onClick={() => void loadFindings()}
-          >
-            {loading ? 'Refreshing...' : 'Refresh'}
-          </button>
-        </div>
+        <button
+          type="button"
+          className="ct-ip-refresh-btn"
+          disabled={loading}
+          onClick={() => void loadFindings()}
+        >
+          {loading ? <Spinner size="xs" light /> : <Icon name="refresh" size={12} />}
+          <span>{loading ? 'Refreshing...' : 'Refresh'}</span>
+        </button>
       </div>
 
-      {/* Loading State */}
+      {/* Shimmer Loading Skeleton */}
       {loading && !data && (
-        <div className="ct-ip-box ct-ip-muted">
-          Checking evaluated security controls for {issueKey || 'this issue'}...
+        <div className="ct-ip-skel-wrap" aria-busy="true" aria-label="Loading issue findings">
+          <div className="ct-skel" style={{ height: 28, width: '70%' }} />
+          <div className="ct-skel" style={{ height: 74, borderRadius: 10 }} />
+          <div className="ct-skel" style={{ height: 74, borderRadius: 10 }} />
         </div>
       )}
 
       {/* Error State (Fail-Closed) */}
       {!loading && error && (
         <div className="ct-ip-banner ct-ip-banner-error" role="alert">
-          <strong>Unable to load ControlTrace findings:</strong> {error}
+          <Icon name="alert" size={14} />
+          <span>
+            <strong>Unable to load ControlTrace findings:</strong> {error}
+          </span>
         </div>
       )}
 
       {/* Loaded State */}
       {!loading && !error && data && (
         <>
-          {/* Summary Strip */}
+          {/* Summary KPI Strip */}
           <div className="ct-ip-summary">
             <span className="ct-ip-pill ct-ip-pill-neutral">
-              Touching {data.controls.length} of {data.evaluatedControlCount} evaluated control
+              Touching {data.controls.length} of {data.evaluatedControlCount} control
               {data.evaluatedControlCount === 1 ? '' : 's'}
             </span>
             <span
@@ -328,13 +341,17 @@ export function IssuePanel({
             <div className="ct-ip-control-list">
               {data.controls.map((ctrl) => {
                 const isExpanded = Boolean(expandedControls[ctrl.controlId]);
+                const activeSubTab =
+                  cardSubTab[ctrl.controlId] ??
+                  (ctrl.findings.length > 0 ? 'findings' : 'checks');
                 const confidenceTooltip =
                   ctrl.confidenceReasons.length > 0
                     ? ctrl.confidenceReasons.join(' • ')
                     : 'Deterministic confidence score';
+                const accent = ctrl.state ? `ct-ip-accent-${ctrl.state}` : 'ct-ip-accent-idle';
 
                 return (
-                  <div key={ctrl.controlId} className="ct-ip-card">
+                  <div key={ctrl.controlId} className={`ct-ip-card ${accent}`}>
                     {/* Control Header Row */}
                     <div className="ct-ip-card-top">
                       <div className="ct-ip-card-main">
@@ -355,12 +372,21 @@ export function IssuePanel({
                           )}
                           <span className="ct-ip-pill ct-ip-pill-neutral">
                             {ctrl.matchKind === 'direct_evidence'
-                              ? 'Direct Jira Evidence'
-                              : 'Linked Change Evidence'}
+                              ? 'Direct Jira'
+                              : 'Linked Change'}
                           </span>
+                        </div>
+
+                        <div className="ct-ip-meter-row">
+                          <OutcomeMeter
+                            passed={ctrl.passedCount}
+                            failed={ctrl.failedCount}
+                            unknown={ctrl.unknownCount}
+                            compact
+                          />
                           <span className="ct-ip-small ct-ip-muted">
                             {ctrl.passedCount} pass · {ctrl.failedCount} fail ·{' '}
-                            {ctrl.unknownCount} unknown
+                            {ctrl.unknownCount} unk
                           </span>
                         </div>
                       </div>
@@ -371,44 +397,86 @@ export function IssuePanel({
                         aria-expanded={isExpanded}
                         onClick={() => toggleExpand(ctrl.controlId)}
                       >
-                        {isExpanded ? 'Hide Details' : 'Inspect Rules'}
+                        <span
+                          className={`ct-ip-chev ${isExpanded ? 'ct-ip-chev-open' : ''}`}
+                        >
+                          <Icon name="chevronRight" size={12} />
+                        </span>
+                        <span>{isExpanded ? 'Hide' : 'Inspect'}</span>
                       </button>
                     </div>
 
                     {/* Stale-Evidence Banner (F18) */}
                     {ctrl.staleMarker && (
                       <div className="ct-ip-banner ct-ip-banner-warn ct-ip-mt-8">
-                        <strong>Evidence changed since last evaluation.</strong>{' '}
-                        {ctrl.staleMarker.reason} Open ControlTrace in the project sidebar and click{' '}
-                        <strong>Recheck</strong>.
+                        <Icon name="clock" size={13} />
+                        <span>
+                          <strong>Evidence changed since last evaluation.</strong>{' '}
+                          {ctrl.staleMarker.reason} Open ControlTrace and click{' '}
+                          <strong>Recheck</strong>.
+                        </span>
                       </div>
                     )}
 
-                    {/* Expanded Per-Rule Checks & Findings */}
+                    {/* Expanded Per-Rule Checks & Findings with Compact Inner Tabs */}
                     {isExpanded && (
                       <div className="ct-ip-details">
                         <div className="ct-ip-small ct-ip-muted">
-                          {ctrl.controlStatement} (Last evaluated:{' '}
-                          {formatTimestamp(ctrl.evaluatedAt)})
+                          {ctrl.controlStatement} · Evaluated {formatTimestamp(ctrl.evaluatedAt)}
                         </div>
 
-                        {/* Findings Section */}
-                        {ctrl.findings.length > 0 && (
-                          <div className="ct-ip-subsection">
-                            <div className="ct-ip-section-label">
-                              Findings ({ctrl.findings.length})
-                            </div>
-                            <div className="ct-ip-items">
-                              {ctrl.findings.map((f) => {
+                        <div className="ct-ip-subtabs" role="tablist">
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activeSubTab === 'findings'}
+                            className={`ct-ip-subtab ${
+                              activeSubTab === 'findings' ? 'ct-ip-subtab-active' : ''
+                            }`}
+                            onClick={() =>
+                              setCardSubTab((prev) => ({
+                                ...prev,
+                                [ctrl.controlId]: 'findings',
+                              }))
+                            }
+                          >
+                            Findings ({ctrl.findings.length})
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activeSubTab === 'checks'}
+                            className={`ct-ip-subtab ${
+                              activeSubTab === 'checks' ? 'ct-ip-subtab-active' : ''
+                            }`}
+                            onClick={() =>
+                              setCardSubTab((prev) => ({
+                                ...prev,
+                                [ctrl.controlId]: 'checks',
+                              }))
+                            }
+                          >
+                            Rule Checks ({ctrl.checks.length})
+                          </button>
+                        </div>
+
+                        {activeSubTab === 'findings' && (
+                          <div className="ct-ip-items">
+                            {ctrl.findings.length === 0 ? (
+                              <div className="ct-ip-small ct-ip-muted">
+                                No failing or unknown findings on this issue for this control.
+                              </div>
+                            ) : (
+                              ctrl.findings.map((f) => {
                                 const decision = ctrl.triage[f.key];
                                 return (
                                   <div key={f.key} className="ct-ip-finding">
-                                    <div className="ct-ip-badge-row">
+                                    <div className="ct-ip-badge-row" style={{ marginTop: 0 }}>
                                       <span className={`ct-ip-pill ct-ip-sev-${f.severity}`}>
                                         {f.severity}
                                       </span>
                                       <span className="ct-ip-pill ct-ip-pill-neutral">
-                                        Status: {f.status}
+                                        {f.status}
                                       </span>
                                       {f.excepted && (
                                         <span className="ct-ip-pill ct-ip-pill-pass">
@@ -459,24 +527,28 @@ export function IssuePanel({
                                     )}
                                   </div>
                                 );
-                              })}
-                            </div>
+                              })
+                            )}
                           </div>
                         )}
 
-                        {/* Rule Check Breakdown */}
-                        {ctrl.checks.length > 0 && (
-                          <div className="ct-ip-subsection">
-                            <div className="ct-ip-section-label">
-                              Evaluated Rule Checks ({ctrl.checks.length})
-                            </div>
-                            <div className="ct-ip-check-list">
-                              {ctrl.checks.map((chk, idx) => (
+                        {activeSubTab === 'checks' && (
+                          <div className="ct-ip-check-list">
+                            {ctrl.checks.length === 0 ? (
+                              <div className="ct-ip-small ct-ip-muted">
+                                No individual rule checks recorded for this issue.
+                              </div>
+                            ) : (
+                              ctrl.checks.map((chk, idx) => (
                                 <div
                                   key={`${chk.ruleId}-${chk.recordId}-${idx}`}
                                   className="ct-ip-check-row"
                                 >
-                                  <span className={`ct-ip-pill ct-ip-out-${chk.status}`}>
+                                  <span
+                                    className={`ct-ip-pill ${
+                                      chk.excepted ? 'ct-ip-out-pass' : `ct-ip-out-${chk.status}`
+                                    }`}
+                                  >
                                     {chk.excepted ? 'Excepted' : OUTCOME_LABELS[chk.status]}
                                   </span>
                                   <div className="ct-ip-check-body">
@@ -487,16 +559,16 @@ export function IssuePanel({
                                     </span>
                                   </div>
                                 </div>
-                              ))}
-                            </div>
+                              ))
+                            )}
                           </div>
                         )}
 
                         {/* Triage / Recheck Guidance Footer */}
                         <div className="ct-ip-triage-hint">
                           <span>
-                            To triage findings, record an exception, or run a live Recheck, open{' '}
-                            <strong>ControlTrace</strong> in the left sidebar of project{' '}
+                            To triage, record exceptions, or run a live Recheck, open{' '}
+                            <strong>ControlTrace</strong> in project{' '}
                             <strong>{resolvedProjectKey || 'this project'}</strong>.
                           </span>
                           {projectHomeUrl && (
@@ -526,15 +598,15 @@ export function IssuePanel({
 }
 
 // ============================================================================
-// 4. Scoped Compact Styles for Jira Issue Panel Iframe
+// 4. Scoped Compact Modern Styles for Jira Issue Panel Iframe
 // ============================================================================
 
 const ISSUE_PANEL_STYLES = `
   .ct-ip-root {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, "Helvetica Neue", sans-serif;
     color: #172B4D;
-    background: #FFFFFF;
-    padding: 8px 4px 12px;
+    background: #F4F6FA;
+    padding: 8px 6px 12px;
     box-sizing: border-box;
     font-size: 13px;
   }
@@ -543,58 +615,87 @@ const ISSUE_PANEL_STYLES = `
     justify-content: space-between;
     align-items: center;
     gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #0D1B36 0%, #16325C 70%, #1D3E78 100%);
+    color: #FFFFFF;
     margin-bottom: 10px;
   }
   .ct-ip-title-group {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 9px;
+    min-width: 0;
   }
   .ct-ip-logo {
-    width: 26px;
-    height: 26px;
-    border-radius: 6px;
-    background: #0C66E4;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, #2684FF 0%, #5E4DB2 100%);
     color: #FFFFFF;
-    font-weight: 700;
-    font-size: 11px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
   }
   .ct-ip-title {
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 700;
     line-height: 1.2;
+    color: #FFFFFF;
   }
   .ct-ip-subtitle {
     font-size: 11px;
-    color: #626F86;
+    color: rgba(255, 255, 255, 0.76);
   }
-  .ct-ip-actions {
-    display: flex;
+  .ct-ip-refresh-btn {
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(255, 255, 255, 0.12);
+    color: #FFFFFF;
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
+    white-space: nowrap;
+    font-family: inherit;
+  }
+  .ct-ip-refresh-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.22);
+  }
+  .ct-ip-refresh-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+
+  .ct-ip-skel-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 6px 2px;
   }
   .ct-ip-btn {
-    border: 1px solid #DCDFE4;
-    background: #F7F8F9;
+    border: 1px solid #D5DCE6;
+    background: #FFFFFF;
     color: #172B4D;
-    border-radius: 5px;
+    border-radius: 7px;
     padding: 4px 10px;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 600;
     cursor: pointer;
     white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: inherit;
   }
-  .ct-ip-btn:hover:not(:disabled) {
-    background: #EBECF0;
+  .ct-ip-btn:hover { background: #EEF5FF; border-color: #85B8FF; color: #0055CC; }
+  .ct-ip-chev {
+    display: inline-flex;
+    transition: transform 0.15s ease;
   }
-  .ct-ip-btn:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
+  .ct-ip-chev-open { transform: rotate(90deg); }
+
   .ct-ip-link {
     background: none;
     border: none;
@@ -604,6 +705,7 @@ const ISSUE_PANEL_STYLES = `
     font-weight: 600;
     text-decoration: underline;
     cursor: pointer;
+    font-family: inherit;
   }
   .ct-ip-summary {
     display: flex;
@@ -612,50 +714,62 @@ const ISSUE_PANEL_STYLES = `
     margin-bottom: 10px;
   }
   .ct-ip-box {
-    background: #F7F8F9;
-    border: 1px solid #DFE1E6;
-    border-radius: 6px;
-    padding: 10px 12px;
+    background: #FFFFFF;
+    border: 1px solid #E1E6EE;
+    border-radius: 10px;
+    padding: 12px 14px;
   }
   .ct-ip-control-list {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
   }
   .ct-ip-card {
-    border: 1px solid #DCDFE4;
-    border-radius: 6px;
-    padding: 10px 12px;
-    background: #FAFBFC;
+    border: 1px solid #E1E6EE;
+    border-left: 4px solid #B3BAC5;
+    border-radius: 10px;
+    padding: 11px 12px;
+    background: #FFFFFF;
+    box-shadow: 0 2px 6px rgba(9, 30, 66, 0.03);
   }
+  .ct-ip-accent-ready_for_review { border-left-color: #1F845A; }
+  .ct-ip-accent-degraded { border-left-color: #C9372C; }
+  .ct-ip-accent-at_risk { border-left-color: #CF9F02; }
+  .ct-ip-accent-insufficient_evidence { border-left-color: #D97706; }
+  .ct-ip-accent-blocked { border-left-color: #6E5DC6; }
+
   .ct-ip-card-top {
     display: flex;
     justify-content: space-between;
     align-items: flex-start;
     gap: 8px;
   }
-  .ct-ip-card-main {
-    min-width: 0;
-    flex: 1;
-  }
+  .ct-ip-card-main { min-width: 0; flex: 1; }
   .ct-ip-control-name {
-    font-size: 13px;
+    font-size: 13.5px;
     font-weight: 700;
-    color: #172B4D;
+    color: #091E42;
   }
   .ct-ip-badge-row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
-    margin-top: 5px;
+    gap: 5px;
+    margin-top: 6px;
+  }
+  .ct-ip-meter-row {
+    display: grid;
+    grid-template-columns: minmax(90px, 160px) auto;
+    align-items: center;
+    gap: 8px;
+    margin-top: 7px;
   }
   .ct-ip-pill {
     display: inline-flex;
     align-items: center;
     padding: 2px 8px;
     border-radius: 999px;
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 700;
     white-space: nowrap;
   }
@@ -672,20 +786,17 @@ const ISSUE_PANEL_STYLES = `
     background: #FFECEB;
     color: #AE2E24;
   }
-  .ct-ip-state-blocked, .ct-ip-conf-unknown {
-    background: #F3F0FF;
-    color: #5E4DB2;
-  }
-  .ct-ip-state-insufficient_evidence, .ct-ip-conf-low {
-    background: #FFF3EB;
-    color: #A54800;
-  }
+  .ct-ip-state-blocked, .ct-ip-conf-unknown { background: #F3F0FF; color: #5E4DB2; }
+  .ct-ip-state-insufficient_evidence, .ct-ip-conf-low { background: #FFF3EB; color: #A54800; }
   .ct-ip-sev-high { background: #FFE2BD; color: #974F0C; }
   .ct-ip-sev-low { background: #E9F2FF; color: #0055CC; }
 
   .ct-ip-banner {
-    border-radius: 5px;
-    padding: 7px 10px;
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    border-radius: 8px;
+    padding: 8px 10px;
     font-size: 12px;
   }
   .ct-ip-banner-warn {
@@ -701,47 +812,60 @@ const ISSUE_PANEL_STYLES = `
   .ct-ip-details {
     margin-top: 10px;
     padding-top: 10px;
-    border-top: 1px solid #DFE1E6;
+    border-top: 1px solid #EEF1F6;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
   }
-  .ct-ip-subsection {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
+  .ct-ip-subtabs {
+    display: inline-flex;
+    gap: 4px;
+    padding: 3px;
+    background: #EFF3F9;
+    border-radius: 8px;
+    align-self: flex-start;
   }
-  .ct-ip-section-label {
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: #626F86;
+  .ct-ip-subtab {
+    border: none;
+    background: transparent;
+    color: #44546F;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: inherit;
   }
+  .ct-ip-subtab-active {
+    background: #FFFFFF;
+    color: #0C66E4;
+    box-shadow: 0 1px 4px rgba(9, 30, 66, 0.1);
+  }
+
   .ct-ip-items, .ct-ip-check-list {
     display: flex;
     flex-direction: column;
     gap: 6px;
   }
   .ct-ip-finding {
-    background: #FFFFFF;
-    border: 1px solid #EBECF0;
-    border-radius: 5px;
+    background: #FAFCFF;
+    border: 1px solid #E5EAF2;
+    border-radius: 8px;
     padding: 8px 10px;
   }
   .ct-ip-check-row {
     display: flex;
     align-items: flex-start;
     gap: 8px;
-    background: #FFFFFF;
-    border: 1px solid #EBECF0;
-    border-radius: 5px;
-    padding: 6px 8px;
+    background: #FAFCFF;
+    border: 1px solid #E5EAF2;
+    border-radius: 8px;
+    padding: 6px 9px;
   }
   .ct-ip-check-body {
     flex: 1;
     min-width: 0;
-    line-height: 1.35;
+    line-height: 1.38;
   }
   .ct-ip-ref-row {
     display: flex;
@@ -754,18 +878,18 @@ const ISSUE_PANEL_STYLES = `
     justify-content: space-between;
     align-items: center;
     gap: 8px;
-    background: #E9F2FF;
-    border: 1px solid #CCE0FF;
-    border-radius: 5px;
+    background: #EEF5FF;
+    border: 1px solid #CFE0FF;
+    border-radius: 8px;
     padding: 7px 10px;
-    font-size: 12px;
+    font-size: 11.5px;
     color: #0055CC;
   }
   .ct-ip-disclaimer {
     margin-top: 10px;
     font-size: 11px;
     color: #626F86;
-    border-top: 1px solid #EBECF0;
+    border-top: 1px solid #E1E6EE;
     padding-top: 8px;
   }
   .ct-ip-small { font-size: 12px; }
