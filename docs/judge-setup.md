@@ -14,7 +14,7 @@ This guide provides everything a Codegeist 2026 judge needs to install, test, ve
 
 ### Install ControlTrace
 1. Open the **Forge Distribution Install Link**:
-   > `https://developer.atlassian.com/console/install/<REPLACE_WITH_YOUR_PRODUCTION_INSTALL_LINK>`
+   > [`installation link`](https://developer.atlassian.com/console/install/8e18d440-683d-4451-b434-0b46f6632733?signature=AYABeDjDBTtIphgMAtTBioxk9dwAAAADAAdhd3Mta21zAEthcm46YXdzOmttczp1cy13ZXN0LTI6NzA5NTg3ODM1MjQzOmtleS83MDVlZDY3MC1mNTdjLTQxYjUtOWY5Yi1lM2YyZGNjMTQ2ZTcAuAECAQB4CxqLTo9l4lqXuFjNim1xJM%2Bp%2F3TVP9xHS2BrU5DRRucB%2BfyXWNtXXMrdbbd2Yk%2BiKgAAAH4wfAYJKoZIhvcNAQcGoG8wbQIBADBoBgkqhkiG9w0BBwEwHgYJYIZIAWUDBAEuMBEEDN0WOeaXdyNWpbUYmgIBEIA7sFXi%2FETMVLk9%2B42J8KGjDpWxAHFJrwnS8qTCk0BOEIfaVl3v3YG%2FMmaAGDhBEd5f00PqlIsItUQ64pYAB2F3cy1rbXMAS2Fybjphd3M6a21zOmV1LXdlc3QtMTo3MDk1ODc4MzUyNDM6a2V5LzQ2MzBjZTZiLTAwYzMtNGRlMi04NzdiLTYyN2UyMDYwZTVjYwC4AQICAHi9bVMAkme4qVQX1fQHo6ePw3H40A7cGfz7yrmSfBWMXgFAm4%2BcqAi%2BDlU0GeWTx0%2BeAAAAfjB8BgkqhkiG9w0BBwagbzBtAgEAMGgGCSqGSIb3DQEHATAeBglghkgBZQMEAS4wEQQMZnUIX5ASlTCVU9ZfAgEQgDvU1HxU91DxfcFBFsHJ8SFdIaiZYGVz8zfHhRn65Q2Uz5qJ65hQMkH6gby2TWRs6U2abtQjUSS1J3GMAAAHYXdzLWttcwBLYXJuOmF3czprbXM6dXMtZWFzdC0xOjcwOTU4NzgzNTI0MzprZXkvNmMxMjBiYTAtNGNkNS00OTg1LWI4MmUtNDBhMDQ5NTJjYzU3ALgBAgIAeDYASx0XCjkny4iLV6vz%2BKtEGSGT6kdt0QRpkn6D%2FlVEAXyAqditEO5u0p4%2FpBJDzqwAAAB%2BMHwGCSqGSIb3DQEHBqBvMG0CAQAwaAYJKoZIhvcNAQcBMB4GCWCGSAFlAwQBLjARBAypRwTp7TWU7jMZhJ8CARCAOwQbvU4Q2PR0XZldUNc9v8jWxbf0wyNGdqiRekeB3AOvtfaDaEtXOX8BUirppMwbj%2B7wB2e6jX4B6DDdAgAAAAAMAAAQAAAAAAAAAAAAAAAAAA4wVNjIrSjZDqYU8OqoyIr%2F%2F%2F%2F%2FAAAAAQAAAAAAAAAAAAAAAQAAADImj%2B8ZoeN5P0FfYbPjHve4lRXDT4FhiM3cDQKPwEapZGDgmNCcGHJ%2B9gRNNJdgafHhvpONaTPABDMGlzI2lKD%2B7IU%3D&product=jira&product=confluence)
 2. Select your Atlassian Cloud site.
 3. Install ControlTrace onto **Jira** and **Confluence** *(selecting both enables Jira project page, Jira issue panel, Confluence policy controls, Confluence evidence publishing, and the Confluence policy byline)*.
 4. Open any Jira project on your site and click **ControlTrace** in the left project navigation sidebar.
@@ -139,25 +139,3 @@ To remove all Sample Pack objects when finished:
 | **C3 Policy Freshness passes immediately** | Confluence Cloud does not allow backdating page version timestamps. Edit C3 and set its freshness window to `0` days, then recheck to observe an immediate deterministic freshness failure. |
 
 ---
-
-## 7. Maintainer Release Checklist (Generating Your Production Install Link)
-
-Before submitting on Devpost, run these steps once from a clean, CI-verified commit:
-
-```powershell
-# 1. Build UI & run full CI suite (Guard G1 + typecheck + all unit/property/contract tests)
-cd static/ui
-npm run build
-cd ../..
-npm run ci
-
-# 2. Deploy the verified build to production (do NOT develop on production after this)
-$env:NODE_OPTIONS="--dns-result-order=ipv4first --no-network-family-autoselection"
-forge deploy -e production --approve MAJOR_VERSION_RULE
-```
-
-3. Open the **Atlassian Developer Console** (`https://developer.atlassian.com/console/myapps/`) → select **ControlTrace** → **Distribution** → **Distribution controls → Edit**.
-4. Select **Sharing** *(choose public **Sharing**, NOT "Sharing within organization", so external judges can install)*. Complete the app details and click **Save changes**.
-5. Under the installation link generator, select both **Jira** and **Confluence**, then click **Copy link**.
-6. Open that installation link in your browser and install onto a **clean Atlassian Cloud site** to verify the judge onboarding flow end-to-end.
-7. Paste the verified link into `README.md`, `docs/judge-setup.md` (Section 1 above), and your Devpost submission form.
